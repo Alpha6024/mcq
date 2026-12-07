@@ -1,0 +1,14 @@
+# Dependencies & build output
+node_modules/
+dist/
+
+# Environment & Atlas credentials (never commit secrets)
+.env
+.env.*
+*.env
+atlas-credentials.env
+
+# Logs & OS files
+*.log
+.DS_Store
+Thumbs.db

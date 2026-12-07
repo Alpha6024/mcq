@@ -1,0 +1,103 @@
+import { BookOpen, Database, PlayCircle, History } from 'lucide-react';
+import { VIEWS } from '../constants/credits.js';
+import SoundSettingsControl from './SoundSettingsControl.jsx';
+
+const NAV_ITEMS = [
+  { id: VIEWS.DASHBOARD, label: 'Dashboard', icon: BookOpen },
+  { id: VIEWS.BANK, label: 'Question Bank', icon: Database },
+  { id: VIEWS.TEST_CONFIG, label: 'Start Test', icon: PlayCircle },
+  { id: VIEWS.HISTORY, label: 'History', icon: History },
+];
+
+export default function Navbar({ activeView, onNavigate, isTestActive }) {
+  return (
+    <header className="sticky top-0 z-30 border-b border-slate-200 bg-white/95 backdrop-blur">
+      <div className="mx-auto flex max-w-6xl items-center justify-between gap-3 px-3 py-2.5 sm:px-6">
+        <button
+          type="button"
+          onClick={() => onNavigate(VIEWS.DASHBOARD)}
+          disabled={isTestActive}
+          className="flex min-h-[44px] items-center gap-2.5 rounded-lg px-2 text-left transition hover:bg-slate-100 disabled:cursor-not-allowed disabled:opacity-70"
+        >
+          <span className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-indigo-600 text-white shadow-xs">
+            <BookOpen className="h-5 w-5" />
+          </span>
+          <div className="leading-tight">
+            <span className="block text-base font-bold tracking-tight text-slate-900 sm:text-lg">
+              MCQ Preparation
+            </span>
+            <span className="hidden text-xs text-slate-500 sm:block">
+              Exam Practice Portal
+            </span>
+          </div>
+        </button>
+
+        {/* Desktop & Tablet navigation */}
+        <nav aria-label="Main navigation" className="hidden items-center gap-1 md:flex">
+          {NAV_ITEMS.map((item) => {
+            const Icon = item.icon;
+            const isActive =
+              activeView === item.id ||
+              (activeView === VIEWS.TEST_RUNNER && item.id === VIEWS.TEST_CONFIG) ||
+              (activeView === VIEWS.RESULTS && item.id === VIEWS.TEST_CONFIG);
+
+            return (
+              <button
+                key={item.id}
+                type="button"
+                disabled={isTestActive && item.id !== VIEWS.TEST_CONFIG}
+                onClick={() => onNavigate(item.id)}
+                className={`flex min-h-[44px] items-center gap-2 rounded-lg px-3 py-2 text-sm font-medium transition ${
+                  isActive
+                    ? 'bg-indigo-50 text-indigo-700'
+                    : 'text-slate-600 hover:bg-slate-100 hover:text-slate-900'
+                } disabled:cursor-not-allowed disabled:opacity-50`}
+              >
+                <Icon className="h-4 w-4 shrink-0" />
+                <span>{item.label}</span>
+              </button>
+            );
+          })}
+        </nav>
+
+        {/* Sound Controls & Active Exam Indicator */}
+        <div className="flex items-center gap-2">
+          {isTestActive && (
+            <span className="hidden rounded-full bg-indigo-50 px-2.5 py-1 text-xs font-semibold text-indigo-700 sm:inline-block md:hidden">
+              Exam Active
+            </span>
+          )}
+          <SoundSettingsControl compact={isTestActive} />
+        </div>
+      </div>
+
+      {/* Mobile bottom/compact strip navigation (hidden during active test) */}
+      {!isTestActive && (
+        <nav
+          aria-label="Mobile navigation"
+          className="grid grid-cols-4 border-t border-slate-100 bg-white md:hidden"
+        >
+          {NAV_ITEMS.map((item) => {
+            const Icon = item.icon;
+            const isActive = activeView === item.id;
+            return (
+              <button
+                key={item.id}
+                type="button"
+                onClick={() => onNavigate(item.id)}
+                className={`flex min-h-[48px] flex-col items-center justify-center gap-0.5 px-1 py-1.5 text-[11px] font-medium transition ${
+                  isActive
+                    ? 'bg-indigo-50/70 text-indigo-700'
+                    : 'text-slate-600 hover:bg-slate-50'
+                }`}
+              >
+                <Icon className="h-4 w-4" />
+                <span className="max-w-full truncate">{item.label.split(' ')[0]}</span>
+              </button>
+            );
+          })}
+        </nav>
+      )}
+    </header>
+  );
+}
