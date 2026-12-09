@@ -50,7 +50,7 @@ export default function AdminLoginModal({ open, onLogin, onClose }) {
               <h3 id="admin-login-title" className="text-base font-bold text-slate-900">
                 Admin Access
               </h3>
-              <p className="text-xs text-slate-500">Enter today&apos;s admin password</p>
+              <p className="text-xs text-slate-500">Enter admin password</p>
             </div>
           </div>
           <button
