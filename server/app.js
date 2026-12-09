@@ -3,8 +3,17 @@ import cors from 'cors';
 import path from 'node:path';
 import fs from 'node:fs';
 import { fileURLToPath } from 'node:url';
-import { getQuestionsCollection, getTestHistoryCollection } from './db/mongo.js';
+import {
+  connectToDatabase,
+  getCreditsMetaCollection,
+  getCreditQuestionsCollection,
+  getTestHistoryCollection,
+  getAdminSessionsCollection,
+  getAdminAuditCollection,
+} from './db/mongo.js';
 import { createApiRouter } from './routes/api.js';
+import { createAdminRouter } from './routes/admin.js';
+import { createLoginRateLimiter } from './utils/adminAuth.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -13,16 +22,40 @@ const __dirname = path.dirname(__filename);
  * Create the Express application. Supports dependency injection for testing.
  */
 export function createApp({
-  getQuestionsCol = getQuestionsCollection,
+  getDb = connectToDatabase,
+  getCreditsCol = getCreditsMetaCollection,
+  getCollection = getCreditQuestionsCollection,
   getHistoryCol = getTestHistoryCollection,
+  getSessionsCol = getAdminSessionsCollection,
+  getAuditCol = getAdminAuditCollection,
+  rateLimiter = createLoginRateLimiter(),
   serveStatic = true,
 } = {}) {
   const app = express();
 
-  app.use(cors());
-  app.use(express.json({ limit: '2mb' }));
+  app.use(cors({ origin: true, credentials: true }));
+  app.use(express.json({ limit: '5mb' }));
 
-  app.use('/api', createApiRouter({ getQuestionsCol, getHistoryCol }));
+  app.use(
+    '/api/admin',
+    createAdminRouter({
+      getDb,
+      getCreditsCol,
+      getCollection,
+      getSessionsCol,
+      getAuditCol,
+      rateLimiter,
+    })
+  );
+
+  app.use(
+    '/api',
+    createApiRouter({
+      getCreditsCol,
+      getCollection,
+      getHistoryCol,
+    })
+  );
 
   // Handle unmatched API routes cleanly
   app.use('/api', (_req, res) => {

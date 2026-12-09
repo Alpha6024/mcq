@@ -58,16 +58,20 @@ function buildImagesArray(doc) {
 }
 
 /**
- * Public quiz representation: NEVER includes correctAnswer, acceptedAnswers,
+ * Public quiz/browse representation: NEVER includes correctAnswer, acceptedAnswers,
  * answerText, or explanation before test submission.
  */
-export function mapQuestionForQuiz(doc) {
+export function mapQuestionForQuiz(doc, creditMeta = null) {
   const options = normalizeOptions(doc.options);
   const images = buildImagesArray(doc);
+  const collectionName = doc.collectionName || creditMeta?.collectionName || '';
+  const creditName = creditMeta?.displayName || collectionName || 'Question Bank';
 
   return {
     id: String(doc._id),
-    creditId: Number(doc.creditId),
+    collectionName,
+    creditName,
+    creditId: doc.creditId ?? creditMeta?.legacyCreditId ?? null,
     questionNumber: Number(doc.questionNumber) || 0,
     question: String(doc.question ?? doc.questionText ?? ''),
     codeSnippet: String(doc.codeSnippet ?? ''),
@@ -82,10 +86,10 @@ export function mapQuestionForQuiz(doc) {
 }
 
 /**
- * Management & post-submission representation: includes answer keys and explanations.
+ * Admin & post-submission representation: includes answer keys and explanations.
  */
-export function mapQuestionForManagement(doc) {
-  const base = mapQuestionForQuiz(doc);
+export function mapQuestionForManagement(doc, creditMeta = null) {
+  const base = mapQuestionForQuiz(doc, creditMeta);
   const acceptedAnswers = normalizeAcceptedAnswers(doc);
   const primaryAnswer = doc.correctAnswer
     ? String(doc.correctAnswer).trim().toUpperCase()
@@ -101,27 +105,29 @@ export function mapQuestionForManagement(doc) {
 }
 
 /**
- * Evaluate submitted test answers exclusively on the backend.
+ * Evaluate submitted test answers exclusively on the backend across one or more collections.
  * Scoring: 1 mark per correct answer, 0 for incorrect or unanswered, no negative marking.
  */
-export function evaluateTestSubmission(questionDocsById, submittedQuestionIds, answersMap = {}) {
-  const totalQuestions = submittedQuestionIds.length;
+export function evaluateTestSubmission(entries, answersMap = {}) {
   let correctCount = 0;
   let wrongCount = 0;
   let unansweredCount = 0;
 
   const evaluatedItems = [];
 
-  for (let index = 0; index < submittedQuestionIds.length; index += 1) {
-    const qId = String(submittedQuestionIds[index]);
-    const doc = questionDocsById.get(qId);
+  for (let index = 0; index < entries.length; index += 1) {
+    const { doc, creditMeta } = entries[index];
     if (!doc) continue;
 
-    const fullQuestion = mapQuestionForManagement(doc);
+    const fullQuestion = mapQuestionForManagement(doc, creditMeta);
+    const qId = fullQuestion.id;
     const validKeys = new Set(fullQuestion.options.map((o) => o.key));
     const acceptedSet = new Set(fullQuestion.acceptedAnswers);
 
-    const rawSelected = answersMap && typeof answersMap === 'object' ? answersMap[qId] : '';
+    const rawSelected =
+      answersMap && typeof answersMap === 'object'
+        ? answersMap[qId] ?? answersMap[`${fullQuestion.collectionName}:${qId}`] ?? ''
+        : '';
     const selectedOption =
       typeof rawSelected === 'string' && validKeys.has(rawSelected.trim().toUpperCase())
         ? rawSelected.trim().toUpperCase()

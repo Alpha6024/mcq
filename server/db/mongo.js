@@ -5,6 +5,24 @@ import { getMongoConfig } from '../config/env.js';
 let client = null;
 let dbInstance = null;
 
+export const RESERVED_COLLECTIONS = new Set([
+  'credits',
+  'questions',
+  'questions_backup',
+  'test_history',
+  'admin_sessions',
+  'admin_audit_logs',
+]);
+
+export function isValidCollectionName(name) {
+  if (typeof name !== 'string') return false;
+  const trimmed = name.trim();
+  if (!/^[a-z][a-z0-9_]{1,49}$/.test(trimmed)) return false;
+  if (trimmed.startsWith('system.')) return false;
+  if (RESERVED_COLLECTIONS.has(trimmed)) return false;
+  return true;
+}
+
 function ensureReliableSrvDns() {
   try {
     const servers = dns.getServers();
@@ -38,14 +56,36 @@ export async function connectToDatabase() {
   return dbInstance;
 }
 
-export async function getQuestionsCollection() {
+export function getMongoClient() {
+  return client;
+}
+
+export async function getCreditsMetaCollection() {
   const db = await connectToDatabase();
-  return db.collection('questions');
+  return db.collection('credits');
+}
+
+export async function getCreditQuestionsCollection(collectionName) {
+  if (!isValidCollectionName(collectionName)) {
+    throw new Error(`Invalid or reserved collection name: ${collectionName}`);
+  }
+  const db = await connectToDatabase();
+  return db.collection(collectionName);
 }
 
 export async function getTestHistoryCollection() {
   const db = await connectToDatabase();
   return db.collection('test_history');
+}
+
+export async function getAdminSessionsCollection() {
+  const db = await connectToDatabase();
+  return db.collection('admin_sessions');
+}
+
+export async function getAdminAuditCollection() {
+  const db = await connectToDatabase();
+  return db.collection('admin_audit_logs');
 }
 
 export async function closeDatabase() {

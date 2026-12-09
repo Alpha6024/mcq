@@ -1,4 +1,4 @@
-import { BookOpen, Database, PlayCircle, History } from 'lucide-react';
+import { BookOpen, Database, PlayCircle, History, ShieldCheck, LogOut, ArrowLeft } from 'lucide-react';
 import { VIEWS } from '../constants/credits.js';
 import SoundSettingsControl from './SoundSettingsControl.jsx';
 
@@ -9,70 +9,106 @@ const NAV_ITEMS = [
   { id: VIEWS.HISTORY, label: 'History', icon: History },
 ];
 
-export default function Navbar({ activeView, onNavigate, isTestActive }) {
+export default function Navbar({
+  activeView,
+  onNavigate,
+  isTestActive,
+  isAdminMode = false,
+  onExitAdminToUser,
+  onAdminLogout,
+}) {
   return (
     <header className="sticky top-0 z-30 border-b border-slate-200 bg-white/95 backdrop-blur">
       <div className="mx-auto flex max-w-6xl items-center justify-between gap-3 px-3 py-2.5 sm:px-6">
         <button
           type="button"
-          onClick={() => onNavigate(VIEWS.DASHBOARD)}
+          onClick={() => (isAdminMode ? onExitAdminToUser() : onNavigate(VIEWS.DASHBOARD))}
           disabled={isTestActive}
           className="flex min-h-[44px] items-center gap-2.5 rounded-lg px-2 text-left transition hover:bg-slate-100 disabled:cursor-not-allowed disabled:opacity-70"
         >
-          <span className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-indigo-600 text-white shadow-xs">
-            <BookOpen className="h-5 w-5" />
+          <span
+            className={`flex h-9 w-9 shrink-0 items-center justify-center rounded-lg text-white shadow-xs ${
+              isAdminMode ? 'bg-slate-900' : 'bg-indigo-600'
+            }`}
+          >
+            {isAdminMode ? <ShieldCheck className="h-5 w-5" /> : <BookOpen className="h-5 w-5" />}
           </span>
           <div className="leading-tight">
             <span className="block text-base font-bold tracking-tight text-slate-900 sm:text-lg">
-              MCQ Preparation
+              {isAdminMode ? 'Admin Dashboard' : 'MCQ Preparation'}
             </span>
             <span className="hidden text-xs text-slate-500 sm:block">
-              Exam Practice Portal
+              {isAdminMode
+                ? 'Manage Question Banks & Imports'
+                : 'Universal MCQ Practice Platform'}
             </span>
           </div>
         </button>
 
-        {/* Desktop & Tablet navigation */}
-        <nav aria-label="Main navigation" className="hidden items-center gap-1 md:flex">
-          {NAV_ITEMS.map((item) => {
-            const Icon = item.icon;
-            const isActive =
-              activeView === item.id ||
-              (activeView === VIEWS.TEST_RUNNER && item.id === VIEWS.TEST_CONFIG) ||
-              (activeView === VIEWS.RESULTS && item.id === VIEWS.TEST_CONFIG);
+        {isAdminMode ? (
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={onExitAdminToUser}
+              className="inline-flex min-h-[44px] items-center gap-1.5 rounded-xl border border-slate-300 bg-white px-3 text-xs font-semibold text-slate-700 hover:bg-slate-50 sm:text-sm"
+            >
+              <ArrowLeft className="h-4 w-4" />
+              <span className="hidden sm:inline">User Mode</span>
+            </button>
+            <button
+              type="button"
+              onClick={onAdminLogout}
+              className="inline-flex min-h-[44px] items-center gap-1.5 rounded-xl bg-red-600 px-3 text-xs font-semibold text-white hover:bg-red-700 sm:text-sm"
+            >
+              <LogOut className="h-4 w-4" />
+              <span>Logout</span>
+            </button>
+          </div>
+        ) : (
+          <>
+            {/* Desktop & Tablet navigation */}
+            <nav aria-label="Main navigation" className="hidden items-center gap-1 md:flex">
+              {NAV_ITEMS.map((item) => {
+                const Icon = item.icon;
+                const isActive =
+                  activeView === item.id ||
+                  (activeView === VIEWS.TEST_RUNNER && item.id === VIEWS.TEST_CONFIG) ||
+                  (activeView === VIEWS.RESULTS && item.id === VIEWS.TEST_CONFIG);
 
-            return (
-              <button
-                key={item.id}
-                type="button"
-                disabled={isTestActive && item.id !== VIEWS.TEST_CONFIG}
-                onClick={() => onNavigate(item.id)}
-                className={`flex min-h-[44px] items-center gap-2 rounded-lg px-3 py-2 text-sm font-medium transition ${
-                  isActive
-                    ? 'bg-indigo-50 text-indigo-700'
-                    : 'text-slate-600 hover:bg-slate-100 hover:text-slate-900'
-                } disabled:cursor-not-allowed disabled:opacity-50`}
-              >
-                <Icon className="h-4 w-4 shrink-0" />
-                <span>{item.label}</span>
-              </button>
-            );
-          })}
-        </nav>
+                return (
+                  <button
+                    key={item.id}
+                    type="button"
+                    disabled={isTestActive && item.id !== VIEWS.TEST_CONFIG}
+                    onClick={() => onNavigate(item.id)}
+                    className={`flex min-h-[44px] items-center gap-2 rounded-lg px-3 py-2 text-sm font-medium transition ${
+                      isActive
+                        ? 'bg-indigo-50 text-indigo-700'
+                        : 'text-slate-600 hover:bg-slate-100 hover:text-slate-900'
+                    } disabled:cursor-not-allowed disabled:opacity-50`}
+                  >
+                    <Icon className="h-4 w-4 shrink-0" />
+                    <span>{item.label}</span>
+                  </button>
+                );
+              })}
+            </nav>
 
-        {/* Sound Controls & Active Exam Indicator */}
-        <div className="flex items-center gap-2">
-          {isTestActive && (
-            <span className="hidden rounded-full bg-indigo-50 px-2.5 py-1 text-xs font-semibold text-indigo-700 sm:inline-block md:hidden">
-              Exam Active
-            </span>
-          )}
-          <SoundSettingsControl compact={isTestActive} />
-        </div>
+            {/* Sound Controls & Active Exam Indicator */}
+            <div className="flex items-center gap-2">
+              {isTestActive && (
+                <span className="hidden rounded-full bg-indigo-50 px-2.5 py-1 text-xs font-semibold text-indigo-700 sm:inline-block md:hidden">
+                  Exam Active
+                </span>
+              )}
+              <SoundSettingsControl compact={isTestActive} />
+            </div>
+          </>
+        )}
       </div>
 
-      {/* Mobile bottom/compact strip navigation (hidden during active test) */}
-      {!isTestActive && (
+      {/* Mobile bottom/compact strip navigation (hidden during active test & admin mode) */}
+      {!isTestActive && !isAdminMode && (
         <nav
           aria-label="Mobile navigation"
           className="grid grid-cols-4 border-t border-slate-100 bg-white md:hidden"

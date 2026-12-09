@@ -9,16 +9,24 @@ import {
   startTestApi,
   checkAnswerApi,
   submitTestApi,
+  adminLoginApi,
+  adminLogoutApi,
+  adminCheckSessionApi,
+  getStoredAdminToken,
+  setStoredAdminToken,
 } from './api/client.js';
 import { generateId } from './utils/formatters.js';
 import { soundManager } from './utils/soundManager.js';
 import Navbar from './components/Navbar.jsx';
+import Footer from './components/Footer.jsx';
+import AdminLoginModal from './components/AdminLoginModal.jsx';
 import Dashboard from './pages/Dashboard.jsx';
 import QuestionBankPage from './pages/QuestionBankPage.jsx';
 import TestConfigPage from './pages/TestConfigPage.jsx';
 import TestRunnerPage from './pages/TestRunnerPage.jsx';
 import ResultsPage from './pages/ResultsPage.jsx';
 import HistoryPage from './pages/HistoryPage.jsx';
+import AdminDashboardPage from './pages/admin/AdminDashboardPage.jsx';
 
 export default function App() {
   const [creditStats, setCreditStats] = useState(null);
@@ -28,11 +36,15 @@ export default function App() {
   const [apiError, setApiError] = useState('');
 
   const [activeView, setActiveView] = useState(VIEWS.DASHBOARD);
-  const [bankCreditFilter, setBankCreditFilter] = useState(null);
+  const [bankCollectionFilter, setBankCollectionFilter] = useState(null);
   const [testConfigPreset, setTestConfigPreset] = useState({
     mode: 'individual',
-    credit: null,
+    collectionName: null,
   });
+
+  // Admin state (verified against backend on every request)
+  const [isAdminAuthenticated, setIsAdminAuthenticated] = useState(false);
+  const [adminLoginOpen, setAdminLoginOpen] = useState(false);
 
   const [isStartingTest, setIsStartingTest] = useState(false);
   const [startError, setStartError] = useState('');
@@ -64,11 +76,26 @@ export default function App() {
     }
   }, []);
 
+  // Verify existing admin session on mount only if token is stored (always defaults to User Mode)
   useEffect(() => {
     loadInitialData();
+
+    if (getStoredAdminToken()) {
+      adminCheckSessionApi()
+        .then(() => setIsAdminAuthenticated(true))
+        .catch(() => {
+          setStoredAdminToken('');
+          setIsAdminAuthenticated(false);
+        });
+    }
   }, [loadInitialData]);
 
-  const startTestSession = async ({ mode, creditId = null, questionIds = null }) => {
+  const startTestSession = async ({
+    mode,
+    collectionName = null,
+    collectionNames = null,
+    items = null,
+  }) => {
     setIsStartingTest(true);
     setStartError('');
     setApiError('');
@@ -77,13 +104,15 @@ export default function App() {
         mode === 'mixed' ? 'mixed' : mode === 'subtest' ? 'subtest' : 'individual';
       const data = await startTestApi({
         mode: normalizedMode,
-        creditId: normalizedMode === 'individual' ? Number(creditId) : null,
-        questionIds: normalizedMode === 'subtest' ? questionIds : null,
+        collectionName: normalizedMode === 'individual' ? collectionName : null,
+        collectionNames: normalizedMode === 'mixed' ? collectionNames : null,
+        items: normalizedMode === 'subtest' ? items : null,
       });
 
       setActiveTest({
         mode: data.mode,
-        creditId: data.creditId,
+        collectionName: data.collectionName || null,
+        collectionNames: data.collectionNames || [],
         modeLabel: data.modeLabel,
         questions: data.questions || [],
         answers: {},
@@ -108,8 +137,11 @@ export default function App() {
     }
   };
 
-  const handleSelectAnswer = async (questionId, optionKey) => {
-    if (!activeTest || activeTest.isReviewMode) return;
+  const handleSelectAnswer = async (questionObj, optionKey) => {
+    if (!activeTest || activeTest.isReviewMode || !questionObj) return;
+    const questionId = questionObj.id;
+    const collectionName = questionObj.collectionName || activeTest.collectionName;
+
     if (activeTest.evaluations?.[questionId] || checkingQuestionId === questionId) {
       return;
     }
@@ -118,6 +150,7 @@ export default function App() {
     setSubmitError('');
     try {
       const result = await checkAnswerApi({
+        collectionName,
         questionId,
         selectedOption: optionKey,
       });
@@ -151,10 +184,16 @@ export default function App() {
     setIsSubmittingTest(true);
     setSubmitError('');
     try {
+      const items = activeTest.questions.map((q) => ({
+        collectionName: q.collectionName || activeTest.collectionName,
+        questionId: q.id,
+      }));
+
       const result = await submitTestApi({
         mode: activeTest.mode,
-        creditId: activeTest.creditId,
-        questionIds: activeTest.questions.map((q) => q.id),
+        collectionName: activeTest.collectionName,
+        collectionNames: activeTest.collectionNames,
+        items,
         answers: activeTest.answers,
       });
 
@@ -222,7 +261,8 @@ export default function App() {
     if (!latestResult) return;
     setActiveTest({
       mode: latestResult.attempt.mode,
-      creditId: latestResult.attempt.creditId,
+      collectionName: latestResult.attempt.collectionName,
+      collectionNames: latestResult.attempt.collectionNames || [],
       modeLabel: latestResult.attempt.modeLabel,
       questions: latestResult.questions,
       answers: latestResult.answers,
@@ -237,50 +277,106 @@ export default function App() {
 
   const handleStartWrongSubtest = () => {
     if (!latestResult?.evaluation?.evaluatedItems) return;
-    const wrongIds = latestResult.evaluation.evaluatedItems
+    const wrongItems = latestResult.evaluation.evaluatedItems
       .filter((item) => item.status === 'wrong')
-      .map((item) => item.question.id);
+      .map((item) => ({
+        collectionName:
+          item.question.collectionName ||
+          (item.question.creditId ? `credit_${item.question.creditId}` : ''),
+        questionId: item.question.id,
+      }))
+      .filter((item) => item.collectionName && item.questionId);
 
-    if (wrongIds.length === 0) return;
-    startTestSession({ mode: 'subtest', questionIds: wrongIds });
+    if (wrongItems.length === 0) return;
+    startTestSession({ mode: 'subtest', items: wrongItems });
   };
 
   const handleRetake = (sourceAttempt) => {
     const mode = sourceAttempt?.mode || latestResult?.attempt?.mode || 'mixed';
-    const creditId = sourceAttempt?.creditId ?? latestResult?.attempt?.creditId ?? 1;
-    const questionIds =
-      mode === 'subtest'
-        ? sourceAttempt?.questionIds?.length
-          ? sourceAttempt.questionIds
-          : (latestResult?.questions || []).map((q) => q.id)
-        : null;
-    startTestSession({ mode, creditId, questionIds });
+    const collectionName =
+      sourceAttempt?.collectionName ||
+      latestResult?.attempt?.collectionName ||
+      (sourceAttempt?.creditId ? `credit_${sourceAttempt.creditId}` : null);
+    const collectionNames =
+      sourceAttempt?.collectionNames || latestResult?.attempt?.collectionNames || null;
+
+    let items = null;
+    if (mode === 'subtest') {
+      if (sourceAttempt?.items?.length) {
+        items = sourceAttempt.items;
+      } else if (latestResult?.questions?.length) {
+        items = latestResult.questions.map((q) => ({
+          collectionName: q.collectionName || (q.creditId ? `credit_${q.creditId}` : ''),
+          questionId: q.id,
+        }));
+      }
+    }
+
+    startTestSession({ mode, collectionName, collectionNames, items });
   };
 
   const handleNavigate = (view) => {
     if (view === VIEWS.TEST_CONFIG) {
-      setTestConfigPreset({ mode: 'individual', credit: null });
+      setTestConfigPreset({ mode: 'individual', collectionName: null });
       setStartError('');
     }
     if (view === VIEWS.BANK) {
-      setBankCreditFilter(null);
+      setBankCollectionFilter(null);
     }
     setActiveView(view);
   };
 
+  const handleOpenAdminEntry = async () => {
+    if (isAdminAuthenticated) {
+      try {
+        await adminCheckSessionApi();
+        setActiveView(VIEWS.ADMIN);
+        return;
+      } catch {
+        setStoredAdminToken('');
+        setIsAdminAuthenticated(false);
+      }
+    }
+    setAdminLoginOpen(true);
+  };
+
+  const handleAdminLogin = async (password) => {
+    await adminLoginApi(password);
+    setIsAdminAuthenticated(true);
+    setAdminLoginOpen(false);
+    setActiveView(VIEWS.ADMIN);
+  };
+
+  const handleAdminLogout = async () => {
+    await adminLogoutApi();
+    setIsAdminAuthenticated(false);
+    setActiveView(VIEWS.DASHBOARD);
+  };
+
+  const handleAdminAuthExpired = () => {
+    setStoredAdminToken('');
+    setIsAdminAuthenticated(false);
+    setActiveView(VIEWS.DASHBOARD);
+    setAdminLoginOpen(true);
+  };
+
+  const isAdminView = activeView === VIEWS.ADMIN && isAdminAuthenticated;
   const isExamInProgress =
     activeView === VIEWS.TEST_RUNNER && activeTest && !activeTest.isReviewMode;
   const hasQuestions = (creditStats?.totalQuestions ?? 0) > 0;
 
   return (
-    <div className="min-h-dvh bg-slate-50 text-slate-900">
+    <div className="flex min-h-dvh flex-col bg-slate-50 text-slate-900">
       <Navbar
         activeView={activeView}
         onNavigate={handleNavigate}
         isTestActive={Boolean(isExamInProgress)}
+        isAdminMode={isAdminView}
+        onExitAdminToUser={() => setActiveView(VIEWS.DASHBOARD)}
+        onAdminLogout={handleAdminLogout}
       />
 
-      <main className="mx-auto max-w-6xl px-3 py-4 sm:px-6 sm:py-6">
+      <main className="mx-auto w-full max-w-6xl flex-1 px-3 py-4 sm:px-6 sm:py-6">
         {apiError && (
           <div className="mb-4 rounded-2xl border border-red-200 bg-red-50 p-4 text-sm text-red-800">
             <strong>Connection Error:</strong> {apiError}
@@ -290,27 +386,36 @@ export default function App() {
         {isLoading ? (
           <div className="flex min-h-[40vh] items-center justify-center">
             <div className="rounded-2xl border border-slate-200 bg-white px-6 py-4 text-sm font-medium text-slate-600 shadow-xs">
-              Connecting to MongoDB Atlas...
+              Loading question banks...
             </div>
           </div>
         ) : (
           <>
-            {activeView === VIEWS.DASHBOARD && (
+            {isAdminView && (
+              <AdminDashboardPage
+                creditStats={creditStats}
+                onRefreshStats={() => loadInitialData({ silent: true })}
+                onAdminAuthExpired={handleAdminAuthExpired}
+                onLogout={handleAdminLogout}
+              />
+            )}
+
+            {!isAdminView && activeView === VIEWS.DASHBOARD && (
               <Dashboard
                 creditStats={creditStats}
                 testHistory={testHistory}
                 isRefreshing={isRefreshing}
                 onRefresh={() => loadInitialData({ silent: true })}
-                onStartTest={(creditId) => {
+                onStartTest={(collectionName) => {
                   setStartError('');
                   setTestConfigPreset({
-                    mode: creditId ? 'individual' : 'mixed',
-                    credit: creditId,
+                    mode: collectionName ? 'individual' : 'mixed',
+                    collectionName,
                   });
                   setActiveView(VIEWS.TEST_CONFIG);
                 }}
-                onManageBank={(creditId) => {
-                  setBankCreditFilter(creditId);
+                onManageBank={(collectionName) => {
+                  setBankCollectionFilter(collectionName);
                   setActiveView(VIEWS.BANK);
                 }}
                 onViewHistory={() => setActiveView(VIEWS.HISTORY)}
@@ -318,25 +423,25 @@ export default function App() {
               />
             )}
 
-            {activeView === VIEWS.BANK && (
+            {!isAdminView && activeView === VIEWS.BANK && (
               <QuestionBankPage
                 creditStats={creditStats}
-                initialCreditFilter={bankCreditFilter}
+                initialCreditFilter={bankCollectionFilter}
               />
             )}
 
-            {activeView === VIEWS.TEST_CONFIG && (
+            {!isAdminView && activeView === VIEWS.TEST_CONFIG && (
               <TestConfigPage
                 creditStats={creditStats}
                 initialMode={testConfigPreset.mode}
-                initialCredit={testConfigPreset.credit}
+                initialCollection={testConfigPreset.collectionName}
                 isStarting={isStartingTest}
                 startError={startError}
                 onBeginTest={startTestSession}
               />
             )}
 
-            {activeView === VIEWS.TEST_RUNNER && activeTest && (
+            {!isAdminView && activeView === VIEWS.TEST_RUNNER && activeTest && (
               <TestRunnerPage
                 modeLabel={activeTest.modeLabel}
                 questions={activeTest.questions}
@@ -361,7 +466,7 @@ export default function App() {
               />
             )}
 
-            {activeView === VIEWS.RESULTS && latestResult && (
+            {!isAdminView && activeView === VIEWS.RESULTS && latestResult && (
               <ResultsPage
                 attempt={latestResult.attempt}
                 evaluation={latestResult.evaluation}
@@ -378,7 +483,7 @@ export default function App() {
               />
             )}
 
-            {activeView === VIEWS.HISTORY && (
+            {!isAdminView && activeView === VIEWS.HISTORY && (
               <HistoryPage
                 testHistory={testHistory}
                 hasQuestions={hasQuestions}
@@ -395,7 +500,7 @@ export default function App() {
                 }}
                 onStartNewTest={() => {
                   setStartError('');
-                  setTestConfigPreset({ mode: 'individual', credit: null });
+                  setTestConfigPreset({ mode: 'individual', collectionName: null });
                   setActiveView(VIEWS.TEST_CONFIG);
                 }}
               />
@@ -403,6 +508,19 @@ export default function App() {
           </>
         )}
       </main>
+
+      {!isExamInProgress && !isAdminView && (
+        <Footer
+          isAdminAuthenticated={isAdminAuthenticated}
+          onOpenAdmin={handleOpenAdminEntry}
+        />
+      )}
+
+      <AdminLoginModal
+        open={adminLoginOpen}
+        onLogin={handleAdminLogin}
+        onClose={() => setAdminLoginOpen(false)}
+      />
     </div>
   );
 }

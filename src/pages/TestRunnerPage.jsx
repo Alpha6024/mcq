@@ -142,14 +142,17 @@ export default function TestRunnerPage({
 
   const options = currentQuestion.options || [];
   const hasOptions = options.length > 0;
-  const creditNum = currentQuestion.creditId ?? currentQuestion.credit;
+  const creditLabel =
+    currentQuestion.creditName ||
+    currentQuestion.collectionName ||
+    (currentQuestion.creditId ? `Credit ${currentQuestion.creditId}` : 'Question Bank');
   const qText = currentQuestion.question ?? currentQuestion.questionText ?? '';
   const revealedAnswerText = instantEval?.answerText || currentQuestion.answerText || '';
   const revealedExplanation = instantEval?.explanation || currentQuestion.explanation || '';
 
   const handleOptionClick = (optionKey) => {
     if (isQuestionEvaluated || isCheckingThis) return;
-    onSelectAnswer(currentQuestion.id, optionKey);
+    onSelectAnswer(currentQuestion, optionKey);
   };
 
   const handleNext = () => {
@@ -318,7 +321,7 @@ export default function TestRunnerPage({
         <section className="rounded-2xl border border-slate-200 bg-white p-4 shadow-xs sm:p-6 [@media(orientation:landscape)_and_(max-height:540px)]:max-h-[calc(100dvh-210px)] [@media(orientation:landscape)_and_(max-height:540px)]:overflow-y-auto">
           <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
             <span className="text-xs font-semibold uppercase tracking-wider text-slate-500">
-              Credit {creditNum} • Q{currentQuestion.questionNumber}
+              {creditLabel} • Q{currentQuestion.questionNumber}
             </span>
 
             {isQuestionEvaluated && (

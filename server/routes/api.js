@@ -1,31 +1,44 @@
 import express from 'express';
 import { ObjectId } from 'mongodb';
+import { isValidCollectionName } from '../db/mongo.js';
 import {
   shuffleArray,
   mapQuestionForQuiz,
-  mapQuestionForManagement,
   evaluateTestSubmission,
 } from '../utils/questionMapper.js';
-
-const VALID_CREDIT_IDS = [1, 2, 3, 4];
 
 function escapeRegex(value) {
   return String(value).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }
 
-function parseCreditId(raw) {
-  if (raw === undefined || raw === null || raw === '') return null;
-  const num = Number(raw);
-  if (!Number.isInteger(num) || !VALID_CREDIT_IDS.includes(num)) {
-    return NaN;
-  }
-  return num;
+function toMongoId(id) {
+  const str = String(id);
+  return ObjectId.isValid(str) && String(new ObjectId(str)) === str ? new ObjectId(str) : str;
 }
 
 function toMongoIds(ids) {
-  return ids.map((id) => {
-    const str = String(id);
-    return ObjectId.isValid(str) && String(new ObjectId(str)) === str ? new ObjectId(str) : str;
+  return ids.map(toMongoId);
+}
+
+function mapCreditMeta(doc, liveCount = null) {
+  return {
+    collectionName: doc.collectionName,
+    displayName: doc.displayName || doc.collectionName,
+    category: doc.category || 'General',
+    description: doc.description || '',
+    questionCount: liveCount !== null ? liveCount : Number(doc.questionCount) || 0,
+    legacyCreditId: doc.legacyCreditId ?? null,
+    createdAt: doc.createdAt || null,
+    lastImportedAt: doc.lastImportedAt || doc.updatedAt || doc.createdAt || null,
+  };
+}
+
+function sortCredits(credits) {
+  return [...credits].sort((a, b) => {
+    const aLeg = a.legacyCreditId ?? Number.MAX_SAFE_INTEGER;
+    const bLeg = b.legacyCreditId ?? Number.MAX_SAFE_INTEGER;
+    if (aLeg !== bLeg) return aLeg - bLeg;
+    return String(a.createdAt || '').localeCompare(String(b.createdAt || ''));
   });
 }
 
@@ -35,7 +48,11 @@ function mapHistorySummary(doc) {
     createdAt: doc.createdAt,
     mode: doc.mode,
     creditId: doc.creditId ?? null,
+    collectionName: doc.collectionName ?? null,
+    collectionNames: Array.isArray(doc.collectionNames) ? doc.collectionNames : [],
+    creditName: doc.creditName ?? null,
     modeLabel: doc.modeLabel,
+    items: Array.isArray(doc.items) ? doc.items : [],
     questionIds: Array.isArray(doc.questionIds) ? doc.questionIds : [],
     totalQuestions: doc.totalQuestions,
     correctCount: doc.correctCount,
@@ -50,17 +67,51 @@ function mapHistorySummary(doc) {
 }
 
 /**
- * Create API router with injected collection resolvers (supports live MongoDB or test mocks).
+ * Public / User API Router.
+ * Never exposes correct answers through public question-fetching endpoints before submission.
  */
-export function createApiRouter({ getQuestionsCol, getHistoryCol }) {
+export function createApiRouter({ getCreditsCol, getCollection, getHistoryCol }) {
   const router = express.Router();
+
+  async function listSortedCreditsWithCounts() {
+    const creditsCol = await getCreditsCol();
+    const metaDocs = await creditsCol.find({}).toArray();
+
+    const enriched = await Promise.all(
+      metaDocs.map(async (meta) => {
+        if (!isValidCollectionName(meta.collectionName)) {
+          return mapCreditMeta(meta, 0);
+        }
+        const col = await getCollection(meta.collectionName);
+        const count = await col.countDocuments({});
+        return mapCreditMeta(meta, count);
+      })
+    );
+
+    return sortCredits(enriched);
+  }
 
   // Health check
   router.get('/health', async (_req, res, next) => {
     try {
-      const col = await getQuestionsCol();
-      const total = await col.countDocuments({ creditId: { $in: VALID_CREDIT_IDS } });
-      res.json({ ok: true, database: 'mcq', totalQuestions: total });
+      const credits = await listSortedCreditsWithCounts();
+      const totalQuestions = credits.reduce((sum, c) => sum + c.questionCount, 0);
+      res.json({
+        ok: true,
+        database: 'mcq',
+        totalCredits: credits.length,
+        totalQuestions,
+      });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  // GET /api/credits
+  router.get('/credits', async (_req, res, next) => {
+    try {
+      const credits = await listSortedCreditsWithCounts();
+      res.json({ total: credits.length, credits });
     } catch (err) {
       next(err);
     }
@@ -69,56 +120,55 @@ export function createApiRouter({ getQuestionsCol, getHistoryCol }) {
   // GET /api/credits/stats
   router.get('/credits/stats', async (_req, res, next) => {
     try {
-      const questionsCol = await getQuestionsCol();
-      const aggregated = await questionsCol
-        .aggregate([
-          { $match: { creditId: { $in: VALID_CREDIT_IDS } } },
-          { $group: { _id: '$creditId', count: { $sum: 1 } } },
-        ])
-        .toArray();
-
-      const countMap = new Map(aggregated.map((row) => [Number(row._id), Number(row.count)]));
-      const credits = VALID_CREDIT_IDS.map((creditId) => ({
-        creditId,
-        label: `Credit ${creditId}`,
-        count: countMap.get(creditId) || 0,
-      }));
-
-      const totalQuestions = credits.reduce((sum, c) => sum + c.count, 0);
-      const creditsAvailable = credits.filter((c) => c.count > 0).length;
+      const credits = await listSortedCreditsWithCounts();
+      const totalQuestions = credits.reduce((sum, c) => sum + c.questionCount, 0);
+      const creditsAvailable = credits.filter((c) => c.questionCount > 0).length;
+      const totalCredits = credits.length;
       const averagePerCredit =
-        totalQuestions > 0 ? Math.round(totalQuestions / VALID_CREDIT_IDS.length) : 0;
+        totalCredits > 0 ? Math.round(totalQuestions / totalCredits) : 0;
+
+      const latestImportAt = credits
+        .map((c) => c.lastImportedAt)
+        .filter(Boolean)
+        .sort()
+        .pop() || null;
 
       res.json({
         totalQuestions,
         creditsAvailable,
-        totalCredits: VALID_CREDIT_IDS.length,
+        totalCredits,
         averagePerCredit,
-        credits,
+        latestImportAt,
+        credits: credits.map((c) => ({
+          ...c,
+          count: c.questionCount,
+        })),
       });
     } catch (err) {
       next(err);
     }
   });
 
-  // GET /api/questions?creditId=1
-  router.get('/questions', async (req, res, next) => {
+  // GET /api/credits/:collectionName/questions (Public: strips answer keys!)
+  router.get('/credits/:collectionName/questions', async (req, res, next) => {
     try {
-      const creditId = parseCreditId(req.query.creditId);
-      if (Number.isNaN(creditId)) {
-        return res.status(400).json({ error: 'Invalid creditId. Must be 1, 2, 3, or 4.' });
+      const collectionName = String(req.params.collectionName || '').trim();
+      if (!isValidCollectionName(collectionName)) {
+        return res.status(400).json({ error: 'Invalid collectionName.' });
       }
 
-      const questionsCol = await getQuestionsCol();
-      const filter = creditId ? { creditId } : { creditId: { $in: VALID_CREDIT_IDS } };
-      const docs = await questionsCol
-        .find(filter)
-        .sort({ creditId: 1, questionNumber: 1, _id: 1 })
-        .toArray();
+      const creditsCol = await getCreditsCol();
+      const creditMeta = await creditsCol.findOne({ collectionName });
+      if (!creditMeta) {
+        return res.status(404).json({ error: `Credit "${collectionName}" not found.` });
+      }
 
-      const questions = docs.map(mapQuestionForManagement);
+      const col = await getCollection(collectionName);
+      const docs = await col.find({}).sort({ questionNumber: 1, _id: 1 }).toArray();
+      const questions = docs.map((doc) => mapQuestionForQuiz(doc, creditMeta));
+
       return res.json({
-        creditId: creditId || null,
+        credit: mapCreditMeta(creditMeta, questions.length),
         total: questions.length,
         questions,
       });
@@ -127,45 +177,57 @@ export function createApiRouter({ getQuestionsCol, getHistoryCol }) {
     }
   });
 
-  // GET /api/questions/search?q=...&creditId=...
+  // GET /api/questions/search?q=...&collectionName=... (Public: strips answer keys!)
   router.get('/questions/search', async (req, res, next) => {
     try {
       const q = String(req.query.q || '').trim();
-      const creditId = parseCreditId(req.query.creditId);
-      if (Number.isNaN(creditId)) {
-        return res.status(400).json({ error: 'Invalid creditId. Must be 1, 2, 3, or 4.' });
+      const targetColName = req.query.collectionName
+        ? String(req.query.collectionName).trim()
+        : null;
+
+      if (targetColName && !isValidCollectionName(targetColName)) {
+        return res.status(400).json({ error: 'Invalid collectionName.' });
       }
 
-      const questionsCol = await getQuestionsCol();
-      const baseFilter = creditId ? { creditId } : { creditId: { $in: VALID_CREDIT_IDS } };
+      const creditsCol = await getCreditsCol();
+      const targetCredits = targetColName
+        ? await creditsCol.find({ collectionName: targetColName }).toArray()
+        : sortCredits(await creditsCol.find({}).toArray());
 
-      let filter = baseFilter;
+      if (targetColName && targetCredits.length === 0) {
+        return res.status(404).json({ error: `Credit "${targetColName}" not found.` });
+      }
+
+      let filter = {};
       if (q) {
         const regex = new RegExp(escapeRegex(q), 'i');
         const orClauses = [
           { question: regex },
           { codeSnippet: regex },
           { 'options.text': regex },
-          { answerText: regex },
           { reviewNote: regex },
         ];
         if (/^\d+$/.test(q)) {
           orClauses.push({ questionNumber: Number(q) });
         }
-        filter = { ...baseFilter, $or: orClauses };
+        filter = { $or: orClauses };
       }
 
-      const docs = await questionsCol
-        .find(filter)
-        .sort({ creditId: 1, questionNumber: 1, _id: 1 })
-        .toArray();
+      const allMatches = [];
+      for (const meta of targetCredits) {
+        if (!isValidCollectionName(meta.collectionName)) continue;
+        const col = await getCollection(meta.collectionName);
+        const docs = await col.find(filter).sort({ questionNumber: 1, _id: 1 }).toArray();
+        for (const doc of docs) {
+          allMatches.push(mapQuestionForQuiz(doc, meta));
+        }
+      }
 
-      const questions = docs.map(mapQuestionForManagement);
       return res.json({
         query: q,
-        creditId: creditId || null,
-        total: questions.length,
-        questions,
+        collectionName: targetColName,
+        total: allMatches.length,
+        questions: allMatches,
       });
     } catch (err) {
       return next(err);
@@ -186,54 +248,123 @@ export function createApiRouter({ getQuestionsCol, getHistoryCol }) {
           .json({ error: 'Invalid test mode. Use "individual", "mixed", or "subtest".' });
       }
 
-      let creditId = null;
-      let filter = { creditId: { $in: VALID_CREDIT_IDS } };
+      const creditsCol = await getCreditsCol();
+      const allCredits = sortCredits(await creditsCol.find({}).toArray());
+      const creditMap = new Map(allCredits.map((c) => [c.collectionName, c]));
+
+      const collected = [];
+      let collectionName = null;
+      let collectionNames = [];
+      let modeLabel = '';
 
       if (isIndividual) {
-        creditId = parseCreditId(req.body?.creditId);
-        if (!creditId || Number.isNaN(creditId)) {
-          return res
-            .status(400)
-            .json({ error: 'Valid creditId (1, 2, 3, or 4) is required for individual mode.' });
+        const requestedCol = req.body?.collectionName
+          ? String(req.body.collectionName).trim()
+          : req.body?.creditId
+            ? `credit_${Number(req.body.creditId)}`
+            : '';
+
+        if (!isValidCollectionName(requestedCol)) {
+          return res.status(400).json({ error: 'Valid collectionName is required for individual mode.' });
         }
-        filter = { creditId };
+
+        const meta = creditMap.get(requestedCol);
+        if (!meta) {
+          return res.status(404).json({ error: `Credit "${requestedCol}" not found.` });
+        }
+
+        collectionName = requestedCol;
+        collectionNames = [requestedCol];
+        modeLabel = meta.displayName || requestedCol;
+
+        const col = await getCollection(requestedCol);
+        const docs = await col.find({}).toArray();
+        for (const doc of docs) {
+          collected.push({ doc, meta });
+        }
+      } else if (isMixed) {
+        const requestedList = Array.isArray(req.body?.collectionNames)
+          ? req.body.collectionNames.map((n) => String(n).trim()).filter(Boolean)
+          : [];
+
+        let targetMetas = [];
+        if (requestedList.length > 0) {
+          for (const name of requestedList) {
+            if (!isValidCollectionName(name)) {
+              return res.status(400).json({ error: `Invalid collection name "${name}".` });
+            }
+            const meta = creditMap.get(name);
+            if (!meta) {
+              return res.status(404).json({ error: `Credit "${name}" not found.` });
+            }
+            targetMetas.push(meta);
+          }
+        } else {
+          targetMetas = allCredits;
+        }
+
+        collectionNames = targetMetas.map((m) => m.collectionName);
+        modeLabel =
+          requestedList.length > 0 && requestedList.length < allCredits.length
+            ? `Mixed Test (${targetMetas.map((m) => m.displayName).join(', ')})`
+            : 'All Credits Mixed Test';
+
+        for (const meta of targetMetas) {
+          if (!isValidCollectionName(meta.collectionName)) continue;
+          const col = await getCollection(meta.collectionName);
+          const docs = await col.find({}).toArray();
+          for (const doc of docs) {
+            collected.push({ doc, meta });
+          }
+        }
       } else if (isSubtest) {
-        const rawIds = req.body?.questionIds;
-        if (!Array.isArray(rawIds) || rawIds.length === 0) {
+        const rawItems = Array.isArray(req.body?.items) ? req.body.items : null;
+        if (!rawItems || rawItems.length === 0) {
           return res
             .status(400)
-            .json({ error: 'questionIds array is required for wrong-questions subtest.' });
+            .json({ error: 'items array ({ collectionName, questionId }) is required for subtest.' });
         }
-        const uniqueIds = Array.from(new Set(rawIds.map((id) => String(id))));
-        filter = { _id: { $in: toMongoIds(uniqueIds) } };
+
+        const byCollection = new Map();
+        for (const item of rawItems) {
+          const colName = String(item?.collectionName || '').trim();
+          const qId = String(item?.questionId || '').trim();
+          if (!isValidCollectionName(colName) || !qId) continue;
+          if (!byCollection.has(colName)) byCollection.set(colName, new Set());
+          byCollection.get(colName).add(qId);
+        }
+
+        if (byCollection.size === 0) {
+          return res.status(400).json({ error: 'No valid question references provided for subtest.' });
+        }
+
+        for (const [colName, idSet] of byCollection.entries()) {
+          const meta = creditMap.get(colName) || { collectionName: colName, displayName: colName };
+          const col = await getCollection(colName);
+          const docs = await col.find({ _id: { $in: toMongoIds(Array.from(idSet)) } }).toArray();
+          for (const doc of docs) {
+            collected.push({ doc, meta });
+          }
+        }
+
+        collectionNames = Array.from(byCollection.keys());
+        modeLabel = 'Wrong Questions Subtest';
       }
 
-      const questionsCol = await getQuestionsCol();
-      const docs = await questionsCol.find(filter).toArray();
-
-      if (docs.length === 0) {
-        return res.status(404).json({
-          error: isIndividual
-            ? `No questions available for Credit ${creditId}.`
-            : isSubtest
-              ? 'No matching questions found for subtest.'
-              : 'No questions available across credits.',
-        });
+      if (collected.length === 0) {
+        return res.status(404).json({ error: 'No questions available for the selected test configuration.' });
       }
 
-      // Shuffle questions before starting and strip ALL answer keys!
-      const shuffled = shuffleArray(docs).map(mapQuestionForQuiz);
+      const shuffled = shuffleArray(collected).map(({ doc, meta }) =>
+        mapQuestionForQuiz(doc, meta)
+      );
 
       const mode = isIndividual ? 'individual' : isSubtest ? 'subtest' : 'mixed';
-      const modeLabel = isIndividual
-        ? `Individual Credit Test (Credit ${creditId})`
-        : isSubtest
-          ? 'Wrong Questions Subtest'
-          : 'All Credits Mixed Test';
 
       return res.json({
         mode,
-        creditId,
+        collectionName,
+        collectionNames,
         modeLabel,
         totalQuestions: shuffled.length,
         questions: shuffled,
@@ -243,12 +374,16 @@ export function createApiRouter({ getQuestionsCol, getHistoryCol }) {
     }
   });
 
-  // POST /api/tests/check-answer (immediate evaluation per question without exposing full bank keys)
+  // POST /api/tests/check-answer
   router.post('/tests/check-answer', async (req, res, next) => {
     try {
+      const collectionName = String(req.body?.collectionName || '').trim();
       const questionId = String(req.body?.questionId || '').trim();
       const selectedOptionRaw = String(req.body?.selectedOption || '').trim().toUpperCase();
 
+      if (!isValidCollectionName(collectionName)) {
+        return res.status(400).json({ error: 'Valid collectionName is required.' });
+      }
       if (!questionId) {
         return res.status(400).json({ error: 'questionId is required.' });
       }
@@ -256,18 +391,19 @@ export function createApiRouter({ getQuestionsCol, getHistoryCol }) {
         return res.status(400).json({ error: 'selectedOption is required.' });
       }
 
-      const questionsCol = await getQuestionsCol();
-      const [mongoId] = toMongoIds([questionId]);
-      const doc = await questionsCol.findOne({ _id: mongoId });
+      const creditsCol = await getCreditsCol();
+      const creditMeta = await creditsCol.findOne({ collectionName });
+      const col = await getCollection(collectionName);
+      const doc = await col.findOne({ _id: toMongoId(questionId) });
 
       if (!doc) {
         return res.status(404).json({ error: 'Question not found.' });
       }
 
-      const docsById = new Map([[String(doc._id), doc]]);
-      const evaluation = evaluateTestSubmission(docsById, [String(doc._id)], {
-        [String(doc._id)]: selectedOptionRaw,
-      });
+      const evaluation = evaluateTestSubmission(
+        [{ doc: { ...doc, collectionName }, creditMeta }],
+        { [String(doc._id)]: selectedOptionRaw }
+      );
 
       const item = evaluation.evaluatedItems[0];
       if (!item) {
@@ -276,6 +412,7 @@ export function createApiRouter({ getQuestionsCol, getHistoryCol }) {
 
       return res.json({
         questionId: String(doc._id),
+        collectionName,
         selectedOption: item.selectedOption,
         isCorrect: item.status === 'correct',
         status: item.status,
@@ -295,45 +432,104 @@ export function createApiRouter({ getQuestionsCol, getHistoryCol }) {
       const rawMode = String(req.body?.mode || '').toLowerCase();
       const mode =
         rawMode === 'mixed' ? 'mixed' : rawMode === 'subtest' ? 'subtest' : 'individual';
-      const creditId = mode === 'individual' ? parseCreditId(req.body?.creditId) : null;
+      const collectionName = req.body?.collectionName
+        ? String(req.body.collectionName).trim()
+        : null;
+      const collectionNames = Array.isArray(req.body?.collectionNames)
+        ? req.body.collectionNames.map((n) => String(n).trim()).filter(Boolean)
+        : collectionName
+          ? [collectionName]
+          : [];
 
-      if (mode === 'individual' && (!creditId || Number.isNaN(creditId))) {
-        return res.status(400).json({ error: 'Invalid creditId in test submission.' });
-      }
-
-      const questionIds = req.body?.questionIds;
-      if (!Array.isArray(questionIds) || questionIds.length === 0) {
-        return res.status(400).json({ error: 'questionIds must be a non-empty array.' });
+      const rawItems = Array.isArray(req.body?.items) ? req.body.items : [];
+      if (rawItems.length === 0) {
+        return res.status(400).json({ error: 'items must be a non-empty array.' });
       }
 
       const answers =
         req.body?.answers && typeof req.body.answers === 'object' ? req.body.answers : {};
 
-      const uniqueIds = Array.from(new Set(questionIds.map((id) => String(id))));
-      const questionsCol = await getQuestionsCol();
-      const docs = await questionsCol.find({ _id: { $in: toMongoIds(uniqueIds) } }).toArray();
+      const creditsCol = await getCreditsCol();
+      const allCredits = await creditsCol.find({}).toArray();
+      const creditMap = new Map(allCredits.map((c) => [c.collectionName, c]));
 
-      if (docs.length === 0) {
+      // Group IDs by collection to fetch efficiently while preserving exact order
+      const byCol = new Map();
+      const orderedCleanItems = [];
+      const seenKeys = new Set();
+
+      for (const item of rawItems) {
+        const colName = String(item?.collectionName || collectionName || '').trim();
+        const qId = String(item?.questionId || '').trim();
+        if (!isValidCollectionName(colName) || !qId) continue;
+        const compositeKey = `${colName}:${qId}`;
+        if (seenKeys.has(compositeKey)) continue;
+        seenKeys.add(compositeKey);
+        orderedCleanItems.push({ collectionName: colName, questionId: qId });
+        if (!byCol.has(colName)) byCol.set(colName, []);
+        byCol.get(colName).push(qId);
+      }
+
+      if (orderedCleanItems.length === 0) {
+        return res.status(400).json({ error: 'No valid question items provided.' });
+      }
+
+      const fetchedMap = new Map();
+      for (const [colName, ids] of byCol.entries()) {
+        const col = await getCollection(colName);
+        const docs = await col.find({ _id: { $in: toMongoIds(ids) } }).toArray();
+        for (const doc of docs) {
+          fetchedMap.set(`${colName}:${String(doc._id)}`, {
+            doc: { ...doc, collectionName: colName },
+            creditMeta: creditMap.get(colName) || { collectionName: colName, displayName: colName },
+          });
+        }
+      }
+
+      const orderedEntries = [];
+      const validItems = [];
+      for (const item of orderedCleanItems) {
+        const key = `${item.collectionName}:${item.questionId}`;
+        const found = fetchedMap.get(key);
+        if (found) {
+          orderedEntries.push(found);
+          validItems.push(item);
+        }
+      }
+
+      if (orderedEntries.length === 0) {
         return res.status(404).json({ error: 'No matching questions found for submission.' });
       }
 
-      const docsById = new Map(docs.map((d) => [String(d._id), d]));
-      const validSubmittedIds = uniqueIds.filter((id) => docsById.has(id));
+      const evaluation = evaluateTestSubmission(orderedEntries, answers);
 
-      const evaluation = evaluateTestSubmission(docsById, validSubmittedIds, answers);
-      const modeLabel =
-        mode === 'individual'
-          ? `Individual Credit Test (Credit ${creditId})`
-          : mode === 'subtest'
-            ? 'Wrong Questions Subtest'
-            : 'All Credits Mixed Test';
+      let modeLabel = 'Practice Test';
+      let creditName = null;
+      if (mode === 'individual') {
+        const meta = creditMap.get(collectionName);
+        creditName = meta?.displayName || collectionName || 'Selected Credit';
+        modeLabel = creditName;
+      } else if (mode === 'subtest') {
+        modeLabel = 'Wrong Questions Subtest';
+      } else {
+        const uniqueCols = Array.from(new Set(validItems.map((i) => i.collectionName)));
+        if (uniqueCols.length < allCredits.length && uniqueCols.length > 0) {
+          const names = uniqueCols.map((c) => creditMap.get(c)?.displayName || c);
+          modeLabel = `Mixed Test (${names.join(', ')})`;
+        } else {
+          modeLabel = 'All Credits Mixed Test';
+        }
+      }
 
       const attemptDoc = {
         createdAt: new Date().toISOString(),
         mode,
-        creditId,
+        collectionName: mode === 'individual' ? collectionName : null,
+        collectionNames: collectionNames.length > 0 ? collectionNames : Array.from(byCol.keys()),
+        creditName,
         modeLabel,
-        questionIds: validSubmittedIds,
+        items: validItems,
+        questionIds: validItems.map((i) => i.questionId),
         totalQuestions: evaluation.totalQuestions,
         correctCount: evaluation.correctCount,
         incorrectCount: evaluation.incorrectCount,

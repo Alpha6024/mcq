@@ -2,6 +2,7 @@ import { describe, it, expect, beforeEach } from 'vitest';
 import { EventEmitter } from 'node:events';
 import { ObjectId } from 'mongodb';
 import { createApp } from '../app.js';
+import { getDailyAdminPassword, createLoginRateLimiter } from '../utils/adminAuth.js';
 
 function createMockCollection(initialDocs = []) {
   const docs = initialDocs.map((d) => ({ ...d }));
@@ -31,23 +32,9 @@ function createMockCollection(initialDocs = []) {
   };
 
   return {
+    _docs: docs,
     async countDocuments(filter = {}) {
       return docs.filter((d) => matchFilter(d, filter)).length;
-    },
-    aggregate(pipeline) {
-      return {
-        async toArray() {
-          const matchStage = pipeline.find((s) => s.$match);
-          const filtered = matchStage
-            ? docs.filter((d) => matchFilter(d, matchStage.$match))
-            : docs;
-          const counts = new Map();
-          for (const d of filtered) {
-            counts.set(d.creditId, (counts.get(d.creditId) || 0) + 1);
-          }
-          return Array.from(counts.entries()).map(([_id, count]) => ({ _id, count }));
-        },
-      };
     },
     find(filter = {}) {
       let result = docs.filter((d) => matchFilter(d, filter));
@@ -57,7 +44,6 @@ function createMockCollection(initialDocs = []) {
             if (spec.createdAt === -1) {
               return new Date(b.createdAt) - new Date(a.createdAt);
             }
-            if (a.creditId !== b.creditId) return (a.creditId || 0) - (b.creditId || 0);
             return (a.questionNumber || 0) - (b.questionNumber || 0);
           });
           return this;
@@ -71,9 +57,24 @@ function createMockCollection(initialDocs = []) {
       return docs.find((d) => matchFilter(d, filter)) || null;
     },
     async insertOne(doc) {
-      const _id = new ObjectId();
+      const _id = doc._id || new ObjectId();
       docs.push({ ...doc, _id });
       return { insertedId: _id };
+    },
+    async insertMany(newDocs) {
+      const insertedIds = {};
+      newDocs.forEach((doc, idx) => {
+        const _id = doc._id || new ObjectId();
+        docs.push({ ...doc, _id });
+        insertedIds[idx] = _id;
+      });
+      return { insertedCount: newDocs.length, insertedIds };
+    },
+    async updateOne(filter, update) {
+      const target = docs.find((d) => matchFilter(d, filter));
+      if (!target) return { matchedCount: 0, modifiedCount: 0 };
+      if (update.$set) Object.assign(target, update.$set);
+      return { matchedCount: 1, modifiedCount: 1 };
     },
     async deleteOne(filter) {
       const idx = docs.findIndex((d) => matchFilter(d, filter));
@@ -89,54 +90,47 @@ function createMockCollection(initialDocs = []) {
   };
 }
 
-/**
- * Invoke Express app directly in-memory without opening a TCP socket.
- */
-function requestApp(app, method, url, body = null) {
+function requestApp(app, method, url, body = null, headers = {}) {
   return new Promise((resolve, reject) => {
     const req = new EventEmitter();
     req.method = method;
     req.url = url;
     req.originalUrl = url;
-    req.headers = { 'content-type': 'application/json' };
+    req.ip = '127.0.0.1';
+    const normalizedHeaders = { 'content-type': 'application/json' };
+    for (const [k, v] of Object.entries(headers || {})) {
+      normalizedHeaders[k.toLowerCase()] = v;
+    }
+    req.headers = normalizedHeaders;
     req.body = body;
-    // Skip express.json stream parsing by pre-populating _body
     if (body !== null) {
       req._body = true;
     }
 
     const res = new EventEmitter();
     res.statusCode = 200;
-    const headers = {};
-    let chunks = '';
+    const resHeaders = {};
     res.setHeader = (k, v) => {
-      headers[k.toLowerCase()] = v;
+      resHeaders[k.toLowerCase()] = v;
     };
-    res.getHeader = (k) => headers[k.toLowerCase()];
+    res.getHeader = (k) => resHeaders[k.toLowerCase()];
     res.removeHeader = (k) => {
-      delete headers[k.toLowerCase()];
+      delete resHeaders[k.toLowerCase()];
     };
     res.status = (code) => {
       res.statusCode = code;
       return res;
     };
     res.json = (payload) => {
-      resolve({ status: res.statusCode, data: payload });
+      resolve({ status: res.statusCode, data: payload, headers: resHeaders });
       return res;
     };
     res.send = (payload) => {
       const parsed = typeof payload === 'string' ? JSON.parse(payload) : payload;
-      resolve({ status: res.statusCode, data: parsed });
+      resolve({ status: res.statusCode, data: parsed, headers: resHeaders });
       return res;
     };
-    res.end = (chunk) => {
-      if (chunk) chunks += String(chunk);
-      try {
-        resolve({ status: res.statusCode, data: chunks ? JSON.parse(chunks) : {} });
-      } catch {
-        resolve({ status: res.statusCode, data: chunks });
-      }
-    };
+    res.end = () => resolve({ status: res.statusCode, data: {}, headers: resHeaders });
 
     app.handle(req, res, (err) => {
       if (err) reject(err);
@@ -144,10 +138,15 @@ function requestApp(app, method, url, body = null) {
   });
 }
 
-describe('MongoDB API & Security Evaluation', () => {
+describe('Universal Dynamic Credits & Admin API', () => {
   let q1Id;
   let q2Id;
   let q3Id;
+  let collectionsMap;
+  let creditsCol;
+  let historyCol;
+  let sessionsCol;
+  let auditCol;
   let app;
 
   beforeEach(() => {
@@ -155,150 +154,319 @@ describe('MongoDB API & Security Evaluation', () => {
     q2Id = new ObjectId();
     q3Id = new ObjectId();
 
-    const questionsCol = createMockCollection([
+    collectionsMap = new Map();
+    collectionsMap.set(
+      'credit_1',
+      createMockCollection([
+        {
+          _id: q1Id,
+          collectionName: 'credit_1',
+          questionNumber: 1,
+          question: 'Which HTML tag creates a hyperlink?',
+          codeSnippet: '<a href="https://example.com">Link</a>',
+          options: [
+            { key: 'A', text: '<a>' },
+            { key: 'B', text: '<link>' },
+          ],
+          correctAnswer: 'A',
+          explanation: 'Anchor tag creates links.',
+          sourcePage: 1,
+        },
+      ])
+    );
+    collectionsMap.set(
+      'credit_2',
+      createMockCollection([
+        {
+          _id: q2Id,
+          collectionName: 'credit_2',
+          questionNumber: 1,
+          question: 'Select a valid HTTP method:',
+          options: [
+            { key: 'A', text: 'GET' },
+            { key: 'B', text: 'POST' },
+            { key: 'C', text: 'FETCH' },
+            { key: 'D', text: 'PUSH' },
+          ],
+          correctAnswer: 'A',
+          acceptedAnswers: ['A', 'B'],
+        },
+        {
+          _id: q3Id,
+          collectionName: 'credit_2',
+          questionNumber: 2,
+          question: 'Unoptioned question example',
+          options: [],
+          answerText: 'Sample reference answer',
+        },
+      ])
+    );
+
+    creditsCol = createMockCollection([
       {
-        _id: q1Id,
-        creditId: 1,
-        questionNumber: 1,
-        question: 'Which HTML tag creates a hyperlink?',
-        codeSnippet: '<a href="https://example.com">Link</a>',
-        options: [
-          { key: 'A', text: '<a>' },
-          { key: 'B', text: '<link>' },
-        ],
-        correctAnswer: 'A',
-        explanation: 'Anchor tag creates links.',
-        sourcePage: 1,
+        collectionName: 'credit_1',
+        displayName: 'Web Basics',
+        category: 'Web',
+        questionCount: 1,
+        legacyCreditId: 1,
+        createdAt: '2026-12-01T00:00:00.000Z',
       },
       {
-        _id: q2Id,
-        creditId: 2,
-        questionNumber: 1,
-        question: 'Select a valid HTTP method:',
-        options: [
-          { key: 'A', text: 'GET' },
-          { key: 'B', text: 'POST' },
-          { key: 'C', text: 'FETCH' },
-          { key: 'D', text: 'PUSH' },
-        ],
-        correctAnswer: 'A',
-        acceptedAnswers: ['A', 'B'],
-        sourcePage: 2,
-      },
-      {
-        _id: q3Id,
-        creditId: 3,
-        questionNumber: 1,
-        question: 'Unoptioned question example',
-        options: [],
-        answerText: 'Sample reference answer',
-        sourcePage: 3,
+        collectionName: 'credit_2',
+        displayName: 'HTTP & APIs',
+        category: 'Networking',
+        questionCount: 2,
+        legacyCreditId: 2,
+        createdAt: '2026-12-01T00:00:00.000Z',
       },
     ]);
+    historyCol = createMockCollection([]);
+    sessionsCol = createMockCollection([]);
+    auditCol = createMockCollection([]);
 
-    const historyCol = createMockCollection([]);
+    const mockDb = {
+      listCollections: ({ name }) => ({
+        async toArray() {
+          return collectionsMap.has(name) ? [{ name }] : [];
+        },
+      }),
+      async createCollection(name) {
+        if (!collectionsMap.has(name)) {
+          collectionsMap.set(name, createMockCollection([]));
+        }
+      },
+    };
+
+    const getCollection = async (name) => {
+      if (!collectionsMap.has(name)) {
+        collectionsMap.set(name, createMockCollection([]));
+      }
+      const col = collectionsMap.get(name);
+      col.drop = async () => {
+        collectionsMap.delete(name);
+      };
+      return col;
+    };
+
     app = createApp({
-      getQuestionsCol: async () => questionsCol,
+      getDb: async () => mockDb,
+      getCreditsCol: async () => creditsCol,
+      getCollection,
       getHistoryCol: async () => historyCol,
+      getSessionsCol: async () => sessionsCol,
+      getAuditCol: async () => auditCol,
+      rateLimiter: createLoginRateLimiter({ maxAttempts: 3 }),
       serveStatic: false,
     });
   });
 
-  it('computes dynamic credit stats without hardcoding', async () => {
-    const res = await requestApp(app, 'GET', '/api/credits/stats');
-    expect(res.status).toBe(200);
-    expect(res.data.totalQuestions).toBe(3);
-    expect(res.data.creditsAvailable).toBe(3);
-    expect(res.data.credits.find((c) => c.creditId === 1).count).toBe(1);
-    expect(res.data.credits.find((c) => c.creditId === 4).count).toBe(0);
+  it('computes dynamic credits stats and hides answer keys on public question endpoints', async () => {
+    const statsRes = await requestApp(app, 'GET', '/api/credits/stats');
+    expect(statsRes.status).toBe(200);
+    expect(statsRes.data.totalCredits).toBe(2);
+    expect(statsRes.data.totalQuestions).toBe(3);
+
+    const publicQuestions = await requestApp(app, 'GET', '/api/credits/credit_1/questions');
+    expect(publicQuestions.status).toBe(200);
+    expect(publicQuestions.data.questions[0]).not.toHaveProperty('correctAnswer');
+    expect(publicQuestions.data.questions[0]).not.toHaveProperty('explanation');
+
+    const searchRes = await requestApp(app, 'GET', '/api/questions/search?q=valid%20HTTP');
+    expect(searchRes.status).toBe(200);
+    expect(searchRes.data.questions).toHaveLength(1);
+    expect(searchRes.data.questions[0]).not.toHaveProperty('correctAnswer');
+    expect(searchRes.data.questions[0]).not.toHaveProperty('acceptedAnswers');
   });
 
-  it('rejects invalid creditId on /api/questions', async () => {
-    const res = await requestApp(app, 'GET', '/api/questions?creditId=9');
-    expect(res.status).toBe(400);
-  });
-
-  it('strips correctAnswer, acceptedAnswers, answerText, and explanation on /api/tests/start', async () => {
-    const res = await requestApp(app, 'POST', '/api/tests/start', {
+  it('supports mixed tests on selected credits, immediate check-answer, subtest, and preserves history after credit deletion', async () => {
+    const startMixed = await requestApp(app, 'POST', '/api/tests/start', {
       mode: 'mixed',
+      collectionNames: ['credit_1', 'credit_2'],
     });
-    expect(res.status).toBe(200);
-    expect(res.data.questions).toHaveLength(3);
-    for (const q of res.data.questions) {
-      expect(q).not.toHaveProperty('correctAnswer');
-      expect(q).not.toHaveProperty('acceptedAnswers');
-      expect(q).not.toHaveProperty('answerText');
-      expect(q).not.toHaveProperty('explanation');
-    }
-  });
+    expect(startMixed.status).toBe(200);
+    expect(startMixed.data.questions).toHaveLength(3);
 
-  it('evaluates answers server-side (including acceptedAnswers and no-option questions) and persists history', async () => {
-    const submitRes = await requestApp(app, 'POST', '/api/tests/submit', {
-      mode: 'mixed',
-      questionIds: [String(q1Id), String(q2Id), String(q3Id)],
-      answers: {
-        [String(q1Id)]: 'B', // wrong (correct is A)
-        [String(q2Id)]: 'B', // correct via acceptedAnswers ['A', 'B']
-        // q3Id has no options -> unanswered, 0 marks, not marked wrong
-      },
-    });
-
-    expect(submitRes.status).toBe(201);
-    expect(submitRes.data.evaluation.correctCount).toBe(1);
-    expect(submitRes.data.evaluation.wrongCount).toBe(1);
-    expect(submitRes.data.evaluation.unansweredCount).toBe(1);
-    expect(submitRes.data.evaluation.marks).toBe(1);
-    expect(submitRes.data.evaluation.percentage).toBe(33.33);
-
-    const historyList = await requestApp(app, 'GET', '/api/test-history');
-    expect(historyList.status).toBe(200);
-    expect(historyList.data.history).toHaveLength(1);
-    const attemptId = historyList.data.history[0].id;
-
-    const detail = await requestApp(app, 'GET', `/api/test-history/${attemptId}`);
-    expect(detail.status).toBe(200);
-    expect(detail.data.evaluation.evaluatedItems).toHaveLength(3);
-  });
-
-  it('evaluates individual options immediately via /api/tests/check-answer and supports wrong-questions subtest mode', async () => {
-    // Immediate check: wrong option for q1 (correct is A)
-    const wrongCheck = await requestApp(app, 'POST', '/api/tests/check-answer', {
+    const checkWrong = await requestApp(app, 'POST', '/api/tests/check-answer', {
+      collectionName: 'credit_1',
       questionId: String(q1Id),
       selectedOption: 'B',
     });
-    expect(wrongCheck.status).toBe(200);
-    expect(wrongCheck.data.isCorrect).toBe(false);
-    expect(wrongCheck.data.correctAnswer).toBe('A');
+    expect(checkWrong.status).toBe(200);
+    expect(checkWrong.data.isCorrect).toBe(false);
+    expect(checkWrong.data.correctAnswer).toBe('A');
 
-    // Immediate check: correct option via acceptedAnswers ['A', 'B'] on q2
-    const rightCheck = await requestApp(app, 'POST', '/api/tests/check-answer', {
-      questionId: String(q2Id),
-      selectedOption: 'B',
+    const submitRes = await requestApp(app, 'POST', '/api/tests/submit', {
+      mode: 'mixed',
+      collectionNames: ['credit_1', 'credit_2'],
+      items: [
+        { collectionName: 'credit_1', questionId: String(q1Id) },
+        { collectionName: 'credit_2', questionId: String(q2Id) },
+        { collectionName: 'credit_2', questionId: String(q3Id) },
+      ],
+      answers: {
+        [String(q1Id)]: 'B',
+        [String(q2Id)]: 'B', // accepted via acceptedAnswers
+      },
     });
-    expect(rightCheck.status).toBe(200);
-    expect(rightCheck.data.isCorrect).toBe(true);
+    expect(submitRes.status).toBe(201);
+    expect(submitRes.data.evaluation.marks).toBe(1);
+    expect(submitRes.data.evaluation.wrongCount).toBe(1);
 
-    // Start a subtest with only the wrong question (q1Id)
     const subtestStart = await requestApp(app, 'POST', '/api/tests/start', {
       mode: 'subtest',
-      questionIds: [String(q1Id)],
+      items: [{ collectionName: 'credit_1', questionId: String(q1Id) }],
     });
     expect(subtestStart.status).toBe(200);
-    expect(subtestStart.data.mode).toBe('subtest');
-    expect(subtestStart.data.modeLabel).toBe('Wrong Questions Subtest');
     expect(subtestStart.data.questions).toHaveLength(1);
-    expect(subtestStart.data.questions[0].id).toBe(String(q1Id));
-    expect(subtestStart.data.questions[0]).not.toHaveProperty('correctAnswer');
+  });
 
-    // Submit the subtest
-    const subtestSubmit = await requestApp(app, 'POST', '/api/tests/submit', {
-      mode: 'subtest',
-      questionIds: [String(q1Id)],
-      answers: { [String(q1Id)]: 'A' },
+  it('generates daily DDYYYY password in Asia/Kolkata, enforces rate limiting, and protects all admin routes', async () => {
+    expect(getDailyAdminPassword(new Date('2026-12-09T10:00:00+05:30'))).toBe('092026');
+    expect(getDailyAdminPassword(new Date('2026-12-10T00:05:00+05:30'))).toBe('102026');
+
+    // Unauthenticated admin access must fail with 401
+    const unauth = await requestApp(app, 'POST', '/api/admin/credits', {
+      displayName: 'Java',
+      collectionName: 'java_test',
     });
-    expect(subtestSubmit.status).toBe(201);
-    expect(subtestSubmit.data.attempt.mode).toBe('subtest');
-    expect(subtestSubmit.data.evaluation.marks).toBe(1);
-    expect(subtestSubmit.data.evaluation.percentage).toBe(100);
+    expect(unauth.status).toBe(401);
+
+    // Trigger rate limit lockout after 3 wrong attempts
+    for (let i = 0; i < 3; i += 1) {
+      const bad = await requestApp(app, 'POST', '/api/admin/login', { password: 'wrong' });
+      expect(bad.status).toBe(i === 2 ? 429 : 401);
+    }
+
+    const lockedOut = await requestApp(app, 'POST', '/api/admin/login', {
+      password: getDailyAdminPassword(),
+    });
+    expect(lockedOut.status).toBe(429);
+  });
+
+  it('allows authenticated admin to create credit, import questions, delete one question, and delete a credit without harming history', async () => {
+    const loginRes = await requestApp(app, 'POST', '/api/admin/login', {
+      password: getDailyAdminPassword(),
+    });
+    expect(loginRes.status).toBe(200);
+    const authHeaders = { Authorization: `Bearer ${loginRes.data.token}` };
+
+    // Create new credit
+    const createRes = await requestApp(
+      app,
+      'POST',
+      '/api/admin/credits',
+      {
+        displayName: 'Java Programming',
+        collectionName: 'java_programming',
+        category: 'Programming',
+      },
+      authHeaders
+    );
+    expect(createRes.status).toBe(201);
+
+    // Reject disallowed fields
+    const badImport = await requestApp(
+      app,
+      'POST',
+      '/api/admin/credits/java_programming/import',
+      {
+        questions: [{ questionNumber: 1, question: 'Q1?', $where: '1==1' }],
+      },
+      authHeaders
+    );
+    expect(badImport.status).toBe(400);
+
+    // Import 2 questions with identical wording but distinct questionNumbers
+    const importRes = await requestApp(
+      app,
+      'POST',
+      '/api/admin/credits/java_programming/import',
+      {
+        questions: [
+          {
+            questionNumber: 1,
+            question: 'What is JVM?',
+            options: [
+              { key: 'A', text: 'Java Virtual Machine' },
+              { key: 'B', text: 'Database' },
+            ],
+            correctAnswer: 'A',
+          },
+          {
+            questionNumber: 2,
+            question: 'What is JVM?',
+            options: [
+              { key: 'A', text: 'Runtime environment' },
+              { key: 'B', text: 'Browser' },
+            ],
+            correctAnswer: 'A',
+          },
+        ],
+      },
+      authHeaders
+    );
+    expect(importRes.status).toBe(201);
+    expect(importRes.data.insertedCount).toBe(2);
+
+    // Admin fetches full questions including answer keys
+    const adminQs = await requestApp(
+      app,
+      'GET',
+      '/api/admin/credits/java_programming/questions',
+      null,
+      authHeaders
+    );
+    expect(adminQs.status).toBe(200);
+    expect(adminQs.data.questions[0].correctAnswer).toBe('A');
+
+    // Delete only questionNumber 1 (leaving questionNumber 2 with identical text intact!)
+    const delOne = await requestApp(
+      app,
+      'DELETE',
+      '/api/admin/credits/java_programming/questions/1',
+      null,
+      authHeaders
+    );
+    expect(delOne.status).toBe(200);
+    expect(delOne.data.remainingCount).toBe(1);
+
+    // Cannot delete system collections
+    const delSystem = await requestApp(
+      app,
+      'DELETE',
+      '/api/admin/credits/test_history',
+      null,
+      authHeaders
+    );
+    expect(delSystem.status).toBe(403);
+
+    // Save a history record before deleting credit
+    const sub = await requestApp(app, 'POST', '/api/tests/submit', {
+      mode: 'individual',
+      collectionName: 'java_programming',
+      items: [{ collectionName: 'java_programming', questionId: adminQs.data.questions[1].id }],
+      answers: {},
+    });
+    expect(sub.status).toBe(201);
+    const attemptId = sub.data.attempt.id;
+
+    // Delete credit completely
+    const delCredit = await requestApp(
+      app,
+      'DELETE',
+      '/api/admin/credits/java_programming',
+      null,
+      authHeaders
+    );
+    expect(delCredit.status).toBe(200);
+
+    // History still works after credit deletion
+    const histDetail = await requestApp(app, 'GET', `/api/test-history/${attemptId}`);
+    expect(histDetail.status).toBe(200);
+
+    // Logout invalidates session
+    await requestApp(app, 'POST', '/api/admin/logout', null, authHeaders);
+    const afterLogout = await requestApp(app, 'GET', '/api/admin/session', null, authHeaders);
+    expect(afterLogout.status).toBe(401);
   });
 });

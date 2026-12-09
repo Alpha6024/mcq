@@ -217,7 +217,10 @@ export default function ResultsPage({
                         Test Q{index + 1}
                       </span>
                       <span className="text-xs text-slate-500">
-                        Credit {question.creditId} • Q{question.questionNumber}
+                        {question.creditName ||
+                          question.collectionName ||
+                          (question.creditId ? `Credit ${question.creditId}` : 'Bank')}{' '}
+                        • Q{question.questionNumber}
                       </span>
                     </div>
 
