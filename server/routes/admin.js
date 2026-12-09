@@ -14,6 +14,7 @@ import {
 } from '../utils/adminAuth.js';
 import { validateImportQuestionsBatch } from '../utils/importValidator.js';
 import { mapQuestionForManagement } from '../utils/questionMapper.js';
+import { mapHistorySummary } from './api.js';
 
 function setSessionCookie(res, token, expiresAt) {
   const maxAgeSec = Math.max(
@@ -41,6 +42,7 @@ export function createAdminRouter({
   getDb,
   getCreditsCol,
   getCollection,
+  getHistoryCol,
   getSessionsCol,
   getAuditCol,
   rateLimiter = createLoginRateLimiter(),
@@ -426,6 +428,89 @@ export function createAdminRouter({
       }
     }
   );
+
+  // GET /api/admin/test-history (all users' history with optional filters by userName, credit, dateFrom, dateTo)
+  router.get('/test-history', requireAdmin, async (req, res, next) => {
+    try {
+      const userNameFilter = String(req.query.userName || '').trim().toLowerCase();
+      const creditFilter = String(req.query.credit || '').trim().toLowerCase();
+      const dateFrom = String(req.query.dateFrom || '').trim();
+      const dateTo = String(req.query.dateTo || '').trim();
+
+      const historyCol = await getHistoryCol();
+      const docs = await historyCol
+        .find({}, { projection: { resultsSnapshot: 0 } })
+        .sort({ createdAt: -1, _id: -1 })
+        .toArray();
+
+      const allMapped = docs.map(mapHistorySummary);
+
+      const filtered = allMapped.filter((item) => {
+        if (userNameFilter) {
+          const name = String(item.userName || 'Legacy / Unknown User').toLowerCase();
+          if (!name.includes(userNameFilter)) return false;
+        }
+
+        if (creditFilter && creditFilter !== 'all') {
+          const matchesCredit =
+            String(item.collectionName || '').toLowerCase() === creditFilter ||
+            (item.collectionNames || []).some((c) => c.toLowerCase() === creditFilter) ||
+            String(item.creditName || '').toLowerCase().includes(creditFilter) ||
+            String(item.modeLabel || '').toLowerCase().includes(creditFilter) ||
+            (item.creditId != null && `credit_${item.creditId}` === creditFilter);
+          if (!matchesCredit) return false;
+        }
+
+        if (dateFrom) {
+          const itemDay = String(item.createdAt || '').slice(0, 10);
+          if (!itemDay || itemDay < dateFrom) return false;
+        }
+
+        if (dateTo) {
+          const itemDay = String(item.createdAt || '').slice(0, 10);
+          if (!itemDay || itemDay > dateTo) return false;
+        }
+
+        return true;
+      });
+
+      const distinctUsers = Array.from(
+        new Set(allMapped.map((i) => i.userName || 'Legacy / Unknown User'))
+      ).sort();
+
+      return res.json({
+        total: filtered.length,
+        totalAll: allMapped.length,
+        distinctUsers,
+        history: filtered,
+      });
+    } catch (err) {
+      return next(err);
+    }
+  });
+
+  // GET /api/admin/test-history/:id
+  router.get('/test-history/:id', requireAdmin, async (req, res, next) => {
+    try {
+      const rawId = String(req.params.id || '');
+      if (!ObjectId.isValid(rawId)) {
+        return res.status(400).json({ error: 'Invalid test history ID.' });
+      }
+
+      const historyCol = await getHistoryCol();
+      const doc = await historyCol.findOne({ _id: new ObjectId(rawId) });
+      if (!doc) {
+        return res.status(404).json({ error: 'Test attempt not found.' });
+      }
+
+      return res.json({
+        attempt: mapHistorySummary(doc),
+        evaluation: doc.resultsSnapshot || null,
+      });
+    } catch (err) {
+      return next(err);
+    }
+  });
 
   return router;
 }

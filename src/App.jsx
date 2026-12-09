@@ -1,6 +1,9 @@
 import { useState, useEffect, useCallback } from 'react';
 import { VIEWS } from './constants/credits.js';
 import {
+  fetchUserSessionApi,
+  createUserSessionApi,
+  logoutUserSessionApi,
   fetchCreditsStats,
   fetchTestHistory,
   fetchTestHistoryDetail,
@@ -20,6 +23,7 @@ import { soundManager } from './utils/soundManager.js';
 import Navbar from './components/Navbar.jsx';
 import Footer from './components/Footer.jsx';
 import AdminLoginModal from './components/AdminLoginModal.jsx';
+import UserProfileGate from './pages/UserProfileGate.jsx';
 import Dashboard from './pages/Dashboard.jsx';
 import QuestionBankPage from './pages/QuestionBankPage.jsx';
 import TestConfigPage from './pages/TestConfigPage.jsx';
@@ -29,6 +33,7 @@ import HistoryPage from './pages/HistoryPage.jsx';
 import AdminDashboardPage from './pages/admin/AdminDashboardPage.jsx';
 
 export default function App() {
+  const [currentUser, setCurrentUser] = useState(null);
   const [creditStats, setCreditStats] = useState(null);
   const [testHistory, setTestHistory] = useState([]);
   const [isLoading, setIsLoading] = useState(true);
@@ -59,12 +64,21 @@ export default function App() {
     try {
       if (silent) setIsRefreshing(true);
       setApiError('');
-      const [stats, historyRes] = await Promise.all([
+
+      const [sessionRes, stats] = await Promise.all([
+        fetchUserSessionApi(),
         fetchCreditsStats(),
-        fetchTestHistory(),
       ]);
       setCreditStats(stats);
-      setTestHistory(historyRes.history || []);
+
+      if (sessionRes?.authenticated && sessionRes.user) {
+        setCurrentUser(sessionRes.user);
+        const historyRes = await fetchTestHistory();
+        setTestHistory(historyRes.history || []);
+      } else {
+        setCurrentUser(null);
+        setTestHistory([]);
+      }
     } catch (err) {
       console.error('Failed to load from backend:', err);
       setApiError(
@@ -76,7 +90,6 @@ export default function App() {
     }
   }, []);
 
-  // Verify existing admin session on mount only if token is stored (always defaults to User Mode)
   useEffect(() => {
     loadInitialData();
 
@@ -89,6 +102,43 @@ export default function App() {
         });
     }
   }, [loadInitialData]);
+
+  const handleUserProfileSubmit = async (fullName) => {
+    const res = await createUserSessionApi(fullName);
+    setCurrentUser(res.user);
+    setActiveTest(null);
+    setLatestResult(null);
+    setActiveView(VIEWS.DASHBOARD);
+
+    try {
+      const historyRes = await fetchTestHistory();
+      setTestHistory(historyRes.history || []);
+    } catch {
+      setTestHistory([]);
+    }
+  };
+
+  const handleSwitchUser = async () => {
+    try {
+      await logoutUserSessionApi();
+    } catch {
+      // ignore network errors on logout
+    }
+    soundManager.stopAll();
+    setCurrentUser(null);
+    setTestHistory([]);
+    setActiveTest(null);
+    setLatestResult(null);
+    setActiveView(VIEWS.DASHBOARD);
+  };
+
+  const handleUserSessionExpired = () => {
+    setCurrentUser(null);
+    setTestHistory([]);
+    setActiveTest(null);
+    setLatestResult(null);
+    setActiveView(VIEWS.DASHBOARD);
+  };
 
   const startTestSession = async ({
     mode,
@@ -219,6 +269,10 @@ export default function App() {
         .then((res) => setTestHistory(res.history || []))
         .catch(() => {});
     } catch (err) {
+      if (err?.status === 401) {
+        handleUserSessionExpired();
+        return;
+      }
       console.error('Failed to submit test:', err);
       setSubmitError(err?.message || 'Failed to submit test for evaluation.');
     } finally {
@@ -253,6 +307,10 @@ export default function App() {
       });
       setActiveView(VIEWS.RESULTS);
     } catch (err) {
+      if (err?.status === 401) {
+        handleUserSessionExpired();
+        return;
+      }
       setApiError(err?.message || 'Failed to load attempt details.');
     }
   };
@@ -361,8 +419,13 @@ export default function App() {
   };
 
   const isAdminView = activeView === VIEWS.ADMIN && isAdminAuthenticated;
+  const isUserGate = !isAdminView && !currentUser;
   const isExamInProgress =
-    activeView === VIEWS.TEST_RUNNER && activeTest && !activeTest.isReviewMode;
+    !isAdminView &&
+    !isUserGate &&
+    activeView === VIEWS.TEST_RUNNER &&
+    activeTest &&
+    !activeTest.isReviewMode;
   const hasQuestions = (creditStats?.totalQuestions ?? 0) > 0;
 
   return (
@@ -371,6 +434,7 @@ export default function App() {
         activeView={activeView}
         onNavigate={handleNavigate}
         isTestActive={Boolean(isExamInProgress)}
+        isUserGate={isUserGate}
         isAdminMode={isAdminView}
         onExitAdminToUser={() => setActiveView(VIEWS.DASHBOARD)}
         onAdminLogout={handleAdminLogout}
@@ -400,7 +464,11 @@ export default function App() {
               />
             )}
 
-            {!isAdminView && activeView === VIEWS.DASHBOARD && (
+            {isUserGate && (
+              <UserProfileGate onSubmitName={handleUserProfileSubmit} />
+            )}
+
+            {!isAdminView && !isUserGate && activeView === VIEWS.DASHBOARD && (
               <Dashboard
                 creditStats={creditStats}
                 testHistory={testHistory}
@@ -423,14 +491,14 @@ export default function App() {
               />
             )}
 
-            {!isAdminView && activeView === VIEWS.BANK && (
+            {!isAdminView && !isUserGate && activeView === VIEWS.BANK && (
               <QuestionBankPage
                 creditStats={creditStats}
                 initialCreditFilter={bankCollectionFilter}
               />
             )}
 
-            {!isAdminView && activeView === VIEWS.TEST_CONFIG && (
+            {!isAdminView && !isUserGate && activeView === VIEWS.TEST_CONFIG && (
               <TestConfigPage
                 creditStats={creditStats}
                 initialMode={testConfigPreset.mode}
@@ -441,7 +509,7 @@ export default function App() {
               />
             )}
 
-            {!isAdminView && activeView === VIEWS.TEST_RUNNER && activeTest && (
+            {!isAdminView && !isUserGate && activeView === VIEWS.TEST_RUNNER && activeTest && (
               <TestRunnerPage
                 modeLabel={activeTest.modeLabel}
                 questions={activeTest.questions}
@@ -466,7 +534,7 @@ export default function App() {
               />
             )}
 
-            {!isAdminView && activeView === VIEWS.RESULTS && latestResult && (
+            {!isAdminView && !isUserGate && activeView === VIEWS.RESULTS && latestResult && (
               <ResultsPage
                 attempt={latestResult.attempt}
                 evaluation={latestResult.evaluation}
@@ -483,8 +551,9 @@ export default function App() {
               />
             )}
 
-            {!isAdminView && activeView === VIEWS.HISTORY && (
+            {!isAdminView && !isUserGate && activeView === VIEWS.HISTORY && (
               <HistoryPage
+                currentUser={currentUser}
                 testHistory={testHistory}
                 hasQuestions={hasQuestions}
                 onViewAttempt={handleViewPastAttempt}
@@ -511,6 +580,8 @@ export default function App() {
 
       {!isExamInProgress && !isAdminView && (
         <Footer
+          currentUser={currentUser}
+          onSwitchUser={handleSwitchUser}
           isAdminAuthenticated={isAdminAuthenticated}
           onOpenAdmin={handleOpenAdminEntry}
         />

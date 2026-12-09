@@ -8,17 +8,23 @@ import {
   Clock,
   LogOut,
   Plus,
+  Sparkles,
+  History,
 } from 'lucide-react';
 import { formatDateTime } from '../../utils/formatters.js';
 import { adminDeleteCreditApi } from '../../api/client.js';
 import ConfirmDialog from '../../components/ConfirmDialog.jsx';
 import AdminImportPage from './AdminImportPage.jsx';
 import AdminQuestionBankPage from './AdminQuestionBankPage.jsx';
+import AdminPromptGeneratorPage from './AdminPromptGeneratorPage.jsx';
+import AdminHistoryPage from './AdminHistoryPage.jsx';
 
 const ADMIN_TABS = [
   { id: 'credits', label: 'Credit Management', icon: Layers },
+  { id: 'prompt', label: 'Generate PDF Import Prompt', icon: Sparkles },
   { id: 'import', label: 'Add Credit / Import', icon: PlusCircle },
   { id: 'bank', label: 'Question Bank', icon: Database },
+  { id: 'history', label: 'Test History', icon: History },
 ];
 
 export default function AdminDashboardPage({
@@ -70,7 +76,7 @@ export default function AdminDashboardPage({
     <div className="space-y-5">
       {/* Mobile-First Admin Section Navigation */}
       <div className="flex flex-wrap items-center justify-between gap-2 rounded-2xl border border-slate-200 bg-white p-2.5 shadow-xs sm:p-3">
-        <div className="grid w-full grid-cols-3 gap-1.5 sm:flex sm:w-auto sm:flex-wrap">
+        <div className="grid w-full grid-cols-2 gap-1.5 sm:flex sm:w-auto sm:flex-wrap">
           {ADMIN_TABS.map((tab) => {
             const Icon = tab.icon;
             const active = activeTab === tab.id;
@@ -230,6 +236,8 @@ export default function AdminDashboardPage({
         </>
       )}
 
+      {activeTab === 'prompt' && <AdminPromptGeneratorPage />}
+
       {activeTab === 'import' && (
         <AdminImportPage
           creditsList={creditsList}
@@ -246,6 +254,13 @@ export default function AdminDashboardPage({
           creditsList={creditsList}
           initialCollection={selectedBankCollection}
           onQuestionsChanged={onRefreshStats}
+          onAdminAuthExpired={onAdminAuthExpired}
+        />
+      )}
+
+      {activeTab === 'history' && (
+        <AdminHistoryPage
+          creditsList={creditsList}
           onAdminAuthExpired={onAdminAuthExpired}
         />
       )}

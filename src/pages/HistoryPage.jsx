@@ -4,6 +4,7 @@ import { formatDateTime } from '../utils/formatters.js';
 import ConfirmDialog from '../components/ConfirmDialog.jsx';
 
 export default function HistoryPage({
+  currentUser,
   testHistory,
   hasQuestions,
   onViewAttempt,
@@ -20,7 +21,9 @@ export default function HistoryPage({
         <div>
           <h1 className="text-xl font-bold text-slate-900 sm:text-2xl">Test History</h1>
           <p className="mt-1 text-sm text-slate-600">
-            All previous attempts stored in MongoDB Atlas.
+            {currentUser
+              ? `Showing saved test attempts for ${currentUser.fullName}.`
+              : 'Your saved test attempts.'}
           </p>
         </div>
 

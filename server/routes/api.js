@@ -6,6 +6,7 @@ import {
   mapQuestionForQuiz,
   evaluateTestSubmission,
 } from '../utils/questionMapper.js';
+import { resolveAuthenticatedUser } from '../utils/userAuth.js';
 
 function escapeRegex(value) {
   return String(value).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
@@ -42,9 +43,12 @@ function sortCredits(credits) {
   });
 }
 
-function mapHistorySummary(doc) {
+export function mapHistorySummary(doc) {
   return {
     id: String(doc._id),
+    userId: doc.userId ?? null,
+    userName: doc.userName || 'Legacy / Unknown User',
+    isLegacy: !doc.userId,
     createdAt: doc.createdAt,
     mode: doc.mode,
     creditId: doc.creditId ?? null,
@@ -70,7 +74,12 @@ function mapHistorySummary(doc) {
  * Public / User API Router.
  * Never exposes correct answers through public question-fetching endpoints before submission.
  */
-export function createApiRouter({ getCreditsCol, getCollection, getHistoryCol }) {
+export function createApiRouter({
+  getCreditsCol,
+  getCollection,
+  getHistoryCol,
+  getUserSessionsCol,
+}) {
   const router = express.Router();
 
   async function listSortedCreditsWithCounts() {
@@ -429,6 +438,13 @@ export function createApiRouter({ getCreditsCol, getCollection, getHistoryCol })
   // POST /api/tests/submit
   router.post('/tests/submit', async (req, res, next) => {
     try {
+      const userSession = await resolveAuthenticatedUser(req, getUserSessionsCol);
+      if (!userSession) {
+        return res.status(401).json({
+          error: 'Please enter your name to start a test session before submitting.',
+        });
+      }
+
       const rawMode = String(req.body?.mode || '').toLowerCase();
       const mode =
         rawMode === 'mixed' ? 'mixed' : rawMode === 'subtest' ? 'subtest' : 'individual';
@@ -522,6 +538,8 @@ export function createApiRouter({ getCreditsCol, getCollection, getHistoryCol })
       }
 
       const attemptDoc = {
+        userId: userSession.userId,
+        userName: userSession.fullName,
         createdAt: new Date().toISOString(),
         mode,
         collectionName: mode === 'individual' ? collectionName : null,
@@ -558,17 +576,23 @@ export function createApiRouter({ getCreditsCol, getCollection, getHistoryCol })
     }
   });
 
-  // GET /api/test-history
-  router.get('/test-history', async (_req, res, next) => {
+  // GET /api/test-history (scoped strictly to authenticated test-taker)
+  router.get('/test-history', async (req, res, next) => {
     try {
+      const userSession = await resolveAuthenticatedUser(req, getUserSessionsCol);
+      if (!userSession) {
+        return res.status(401).json({ error: 'Test-taker session required.' });
+      }
+
       const historyCol = await getHistoryCol();
       const docs = await historyCol
-        .find({}, { projection: { resultsSnapshot: 0 } })
+        .find({ userId: userSession.userId }, { projection: { resultsSnapshot: 0 } })
         .sort({ createdAt: -1, _id: -1 })
         .toArray();
 
       return res.json({
         total: docs.length,
+        user: { userId: userSession.userId, fullName: userSession.fullName },
         history: docs.map(mapHistorySummary),
       });
     } catch (err) {
@@ -576,9 +600,14 @@ export function createApiRouter({ getCreditsCol, getCollection, getHistoryCol })
     }
   });
 
-  // GET /api/test-history/:id
+  // GET /api/test-history/:id (scoped strictly to authenticated test-taker)
   router.get('/test-history/:id', async (req, res, next) => {
     try {
+      const userSession = await resolveAuthenticatedUser(req, getUserSessionsCol);
+      if (!userSession) {
+        return res.status(401).json({ error: 'Test-taker session required.' });
+      }
+
       const rawId = String(req.params.id || '');
       if (!ObjectId.isValid(rawId)) {
         return res.status(400).json({ error: 'Invalid test history ID.' });
@@ -586,7 +615,7 @@ export function createApiRouter({ getCreditsCol, getCollection, getHistoryCol })
 
       const historyCol = await getHistoryCol();
       const doc = await historyCol.findOne({ _id: new ObjectId(rawId) });
-      if (!doc) {
+      if (!doc || doc.userId !== userSession.userId) {
         return res.status(404).json({ error: 'Test attempt not found.' });
       }
 
@@ -599,16 +628,24 @@ export function createApiRouter({ getCreditsCol, getCollection, getHistoryCol })
     }
   });
 
-  // DELETE /api/test-history/:id
+  // DELETE /api/test-history/:id (scoped strictly to authenticated test-taker)
   router.delete('/test-history/:id', async (req, res, next) => {
     try {
+      const userSession = await resolveAuthenticatedUser(req, getUserSessionsCol);
+      if (!userSession) {
+        return res.status(401).json({ error: 'Test-taker session required.' });
+      }
+
       const rawId = String(req.params.id || '');
       if (!ObjectId.isValid(rawId)) {
         return res.status(400).json({ error: 'Invalid test history ID.' });
       }
 
       const historyCol = await getHistoryCol();
-      const del = await historyCol.deleteOne({ _id: new ObjectId(rawId) });
+      const del = await historyCol.deleteOne({
+        _id: new ObjectId(rawId),
+        userId: userSession.userId,
+      });
       if (del.deletedCount === 0) {
         return res.status(404).json({ error: 'Test attempt not found.' });
       }
@@ -619,11 +656,16 @@ export function createApiRouter({ getCreditsCol, getCollection, getHistoryCol })
     }
   });
 
-  // DELETE /api/test-history
-  router.delete('/test-history', async (_req, res, next) => {
+  // DELETE /api/test-history (scoped strictly to authenticated test-taker)
+  router.delete('/test-history', async (req, res, next) => {
     try {
+      const userSession = await resolveAuthenticatedUser(req, getUserSessionsCol);
+      if (!userSession) {
+        return res.status(401).json({ error: 'Test-taker session required.' });
+      }
+
       const historyCol = await getHistoryCol();
-      const del = await historyCol.deleteMany({});
+      const del = await historyCol.deleteMany({ userId: userSession.userId });
       return res.json({ deletedCount: del.deletedCount });
     } catch (err) {
       return next(err);

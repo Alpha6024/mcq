@@ -10,9 +10,12 @@ import {
   getTestHistoryCollection,
   getAdminSessionsCollection,
   getAdminAuditCollection,
+  getUsersCollection,
+  getUserSessionsCollection,
 } from './db/mongo.js';
 import { createApiRouter } from './routes/api.js';
 import { createAdminRouter } from './routes/admin.js';
+import { createUserRouter } from './routes/user.js';
 import { createLoginRateLimiter } from './utils/adminAuth.js';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -28,6 +31,8 @@ export function createApp({
   getHistoryCol = getTestHistoryCollection,
   getSessionsCol = getAdminSessionsCollection,
   getAuditCol = getAdminAuditCollection,
+  getUsersCol = getUsersCollection,
+  getUserSessionsCol = getUserSessionsCollection,
   rateLimiter = createLoginRateLimiter(),
   serveStatic = true,
 } = {}) {
@@ -37,11 +42,20 @@ export function createApp({
   app.use(express.json({ limit: '5mb' }));
 
   app.use(
+    '/api/user',
+    createUserRouter({
+      getUsersCol,
+      getUserSessionsCol,
+    })
+  );
+
+  app.use(
     '/api/admin',
     createAdminRouter({
       getDb,
       getCreditsCol,
       getCollection,
+      getHistoryCol,
       getSessionsCol,
       getAuditCol,
       rateLimiter,
@@ -54,6 +68,7 @@ export function createApp({
       getCreditsCol,
       getCollection,
       getHistoryCol,
+      getUserSessionsCol,
     })
   );
 

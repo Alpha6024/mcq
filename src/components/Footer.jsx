@@ -1,10 +1,32 @@
-import { Lock } from 'lucide-react';
+import { Lock, UserRound } from 'lucide-react';
 
-export default function Footer({ isAdminAuthenticated, onOpenAdmin }) {
+export default function Footer({
+  currentUser,
+  onSwitchUser,
+  isAdminAuthenticated,
+  onOpenAdmin,
+}) {
   return (
     <footer className="mt-8 border-t border-slate-200 bg-white/60">
-      <div className="mx-auto flex max-w-6xl items-center justify-between px-3 py-4 text-xs text-slate-400 sm:px-6">
-        <span>Universal MCQ Practice Platform</span>
+      <div className="mx-auto flex max-w-6xl flex-wrap items-center justify-between gap-2 px-3 py-3 text-xs text-slate-400 sm:px-6">
+        <div className="flex flex-wrap items-center gap-3">
+          <span>Universal MCQ Practice Platform</span>
+          {currentUser && (
+            <span className="inline-flex items-center gap-1.5 text-slate-500">
+              <UserRound className="h-3.5 w-3.5" />
+              <span>{currentUser.fullName}</span>
+              <span aria-hidden="true">•</span>
+              <button
+                type="button"
+                onClick={onSwitchUser}
+                className="font-medium text-indigo-600 hover:text-indigo-700 hover:underline"
+              >
+                Switch User
+              </button>
+            </span>
+          )}
+        </div>
+
         <button
           type="button"
           onClick={onOpenAdmin}

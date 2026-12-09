@@ -12,6 +12,8 @@ export const RESERVED_COLLECTIONS = new Set([
   'test_history',
   'admin_sessions',
   'admin_audit_logs',
+  'users',
+  'user_sessions',
 ]);
 
 export function isValidCollectionName(name) {
@@ -86,6 +88,16 @@ export async function getAdminSessionsCollection() {
 export async function getAdminAuditCollection() {
   const db = await connectToDatabase();
   return db.collection('admin_audit_logs');
+}
+
+export async function getUsersCollection() {
+  const db = await connectToDatabase();
+  return db.collection('users');
+}
+
+export async function getUserSessionsCollection() {
+  const db = await connectToDatabase();
+  return db.collection('user_sessions');
 }
 
 export async function closeDatabase() {

@@ -59,6 +59,25 @@ async function requestJson(path, options = {}, { useAdminAuth = false } = {}) {
   return data;
 }
 
+// --- Test-Taker Profile & Session APIs (HttpOnly cookie) ---
+
+export function fetchUserSessionApi() {
+  return requestJson('/user/session');
+}
+
+export function createUserSessionApi(fullName) {
+  return requestJson('/user/session', {
+    method: 'POST',
+    body: JSON.stringify({ fullName }),
+  });
+}
+
+export function logoutUserSessionApi() {
+  return requestJson('/user/logout', {
+    method: 'POST',
+  });
+}
+
 // --- Public / User APIs ---
 
 export function fetchCredits() {
@@ -204,6 +223,28 @@ export function adminDeleteQuestionApi(collectionName, questionNumber, questionI
   return requestJson(
     `/admin/credits/${encodeURIComponent(collectionName)}/questions/${encodeURIComponent(questionNumber)}${query}`,
     { method: 'DELETE' },
+    { useAdminAuth: true }
+  );
+}
+
+export function adminFetchTestHistoryApi({ userName = '', credit = '', dateFrom = '', dateTo = '' } = {}) {
+  const params = new URLSearchParams();
+  if (userName) params.set('userName', userName);
+  if (credit && credit !== 'all') params.set('credit', credit);
+  if (dateFrom) params.set('dateFrom', dateFrom);
+  if (dateTo) params.set('dateTo', dateTo);
+  const qs = params.toString();
+  return requestJson(
+    `/admin/test-history${qs ? `?${qs}` : ''}`,
+    {},
+    { useAdminAuth: true }
+  );
+}
+
+export function adminFetchTestHistoryDetailApi(id) {
+  return requestJson(
+    `/admin/test-history/${encodeURIComponent(id)}`,
+    {},
     { useAdminAuth: true }
   );
 }

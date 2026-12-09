@@ -13,6 +13,7 @@ export default function Navbar({
   activeView,
   onNavigate,
   isTestActive,
+  isUserGate = false,
   isAdminMode = false,
   onExitAdminToUser,
   onAdminLogout,
@@ -64,6 +65,8 @@ export default function Navbar({
               <span>Logout</span>
             </button>
           </div>
+        ) : isUserGate ? (
+          <SoundSettingsControl compact />
         ) : (
           <>
             {/* Desktop & Tablet navigation */}
@@ -107,8 +110,8 @@ export default function Navbar({
         )}
       </div>
 
-      {/* Mobile bottom/compact strip navigation (hidden during active test & admin mode) */}
-      {!isTestActive && !isAdminMode && (
+      {/* Mobile bottom/compact strip navigation (hidden during active test, user gate, & admin mode) */}
+      {!isTestActive && !isAdminMode && !isUserGate && (
         <nav
           aria-label="Mobile navigation"
           className="grid grid-cols-4 border-t border-slate-100 bg-white md:hidden"

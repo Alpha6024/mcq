@@ -147,7 +147,16 @@ describe('Universal Dynamic Credits & Admin API', () => {
   let historyCol;
   let sessionsCol;
   let auditCol;
+  let usersCol;
+  let userSessionsCol;
   let app;
+
+  const extractUserCookie = (res) => {
+    const raw = res.headers?.['set-cookie'];
+    const arr = Array.isArray(raw) ? raw : raw ? [raw] : [];
+    const found = arr.find((c) => c.startsWith('mcq_user_session='));
+    return found ? found.split(';')[0] : '';
+  };
 
   beforeEach(() => {
     q1Id = new ObjectId();
@@ -220,9 +229,26 @@ describe('Universal Dynamic Credits & Admin API', () => {
         createdAt: '2026-12-01T00:00:00.000Z',
       },
     ]);
-    historyCol = createMockCollection([]);
+    historyCol = createMockCollection([
+      {
+        _id: new ObjectId(),
+        createdAt: '2026-12-01T08:00:00.000Z',
+        mode: 'individual',
+        creditId: 1,
+        modeLabel: 'Credit 1',
+        totalQuestions: 10,
+        correctCount: 8,
+        wrongCount: 2,
+        unansweredCount: 0,
+        marks: 8,
+        maxMarks: 10,
+        percentage: 80,
+      },
+    ]);
     sessionsCol = createMockCollection([]);
     auditCol = createMockCollection([]);
+    usersCol = createMockCollection([]);
+    userSessionsCol = createMockCollection([]);
 
     const mockDb = {
       listCollections: ({ name }) => ({
@@ -255,6 +281,8 @@ describe('Universal Dynamic Credits & Admin API', () => {
       getHistoryCol: async () => historyCol,
       getSessionsCol: async () => sessionsCol,
       getAuditCol: async () => auditCol,
+      getUsersCol: async () => usersCol,
+      getUserSessionsCol: async () => userSessionsCol,
       rateLimiter: createLoginRateLimiter({ maxAttempts: 3 }),
       serveStatic: false,
     });
@@ -295,19 +323,32 @@ describe('Universal Dynamic Credits & Admin API', () => {
     expect(checkWrong.data.isCorrect).toBe(false);
     expect(checkWrong.data.correctAnswer).toBe('A');
 
-    const submitRes = await requestApp(app, 'POST', '/api/tests/submit', {
-      mode: 'mixed',
-      collectionNames: ['credit_1', 'credit_2'],
-      items: [
-        { collectionName: 'credit_1', questionId: String(q1Id) },
-        { collectionName: 'credit_2', questionId: String(q2Id) },
-        { collectionName: 'credit_2', questionId: String(q3Id) },
-      ],
-      answers: {
-        [String(q1Id)]: 'B',
-        [String(q2Id)]: 'B', // accepted via acceptedAnswers
-      },
+    const userInit = await requestApp(app, 'POST', '/api/user/session', {
+      fullName: 'Alice Student',
     });
+    expect(userInit.status).toBe(201);
+    const aliceCookie = extractUserCookie(userInit);
+    expect(aliceCookie).toContain('mcq_user_session=');
+
+    const submitRes = await requestApp(
+      app,
+      'POST',
+      '/api/tests/submit',
+      {
+        mode: 'mixed',
+        collectionNames: ['credit_1', 'credit_2'],
+        items: [
+          { collectionName: 'credit_1', questionId: String(q1Id) },
+          { collectionName: 'credit_2', questionId: String(q2Id) },
+          { collectionName: 'credit_2', questionId: String(q3Id) },
+        ],
+        answers: {
+          [String(q1Id)]: 'B',
+          [String(q2Id)]: 'B', // accepted via acceptedAnswers
+        },
+      },
+      { cookie: aliceCookie }
+    );
     expect(submitRes.status).toBe(201);
     expect(submitRes.data.evaluation.marks).toBe(1);
     expect(submitRes.data.evaluation.wrongCount).toBe(1);
@@ -440,13 +481,24 @@ describe('Universal Dynamic Credits & Admin API', () => {
     );
     expect(delSystem.status).toBe(403);
 
-    // Save a history record before deleting credit
-    const sub = await requestApp(app, 'POST', '/api/tests/submit', {
-      mode: 'individual',
-      collectionName: 'java_programming',
-      items: [{ collectionName: 'java_programming', questionId: adminQs.data.questions[1].id }],
-      answers: {},
+    // Save a history record before deleting credit (requires test-taker session)
+    const userInit = await requestApp(app, 'POST', '/api/user/session', {
+      fullName: 'Tester One',
     });
+    const userCookie = extractUserCookie(userInit);
+
+    const sub = await requestApp(
+      app,
+      'POST',
+      '/api/tests/submit',
+      {
+        mode: 'individual',
+        collectionName: 'java_programming',
+        items: [{ collectionName: 'java_programming', questionId: adminQs.data.questions[1].id }],
+        answers: {},
+      },
+      { cookie: userCookie }
+    );
     expect(sub.status).toBe(201);
     const attemptId = sub.data.attempt.id;
 
@@ -461,12 +513,119 @@ describe('Universal Dynamic Credits & Admin API', () => {
     expect(delCredit.status).toBe(200);
 
     // History still works after credit deletion
-    const histDetail = await requestApp(app, 'GET', `/api/test-history/${attemptId}`);
+    const histDetail = await requestApp(
+      app,
+      'GET',
+      `/api/test-history/${attemptId}`,
+      null,
+      { cookie: userCookie }
+    );
     expect(histDetail.status).toBe(200);
 
     // Logout invalidates session
     await requestApp(app, 'POST', '/api/admin/logout', null, authHeaders);
     const afterLogout = await requestApp(app, 'GET', '/api/admin/session', null, authHeaders);
     expect(afterLogout.status).toBe(401);
+  });
+
+  it('persists test-taker HttpOnly sessions, isolates user history, handles Switch User, and exposes filtered admin history', async () => {
+    // Reject submitting without a valid user session
+    const unauthSubmit = await requestApp(app, 'POST', '/api/tests/submit', {
+      mode: 'individual',
+      collectionName: 'credit_1',
+      items: [{ collectionName: 'credit_1', questionId: String(q1Id) }],
+      answers: { [String(q1Id)]: 'A' },
+    });
+    expect(unauthSubmit.status).toBe(401);
+
+    // User A creates profile -> gets HttpOnly cookie
+    const aliceStart = await requestApp(app, 'POST', '/api/user/session', {
+      fullName: 'Alice Verma',
+    });
+    expect(aliceStart.status).toBe(201);
+    const aliceCookie = extractUserCookie(aliceStart);
+    expect(aliceStart.headers['set-cookie']).toContain('HttpOnly');
+
+    // Verify GET /api/user/session works via cookie
+    const aliceCheck = await requestApp(app, 'GET', '/api/user/session', null, {
+      cookie: aliceCookie,
+    });
+    expect(aliceCheck.data.authenticated).toBe(true);
+    expect(aliceCheck.data.user.fullName).toBe('Alice Verma');
+
+    // Submit attempt with spoofed userId/userName in body -> backend ignores body and uses Alice's session
+    const aliceSubmit = await requestApp(
+      app,
+      'POST',
+      '/api/tests/submit',
+      {
+        mode: 'individual',
+        collectionName: 'credit_1',
+        userId: 'spoofed_user',
+        userName: 'Spoofed Name',
+        items: [{ collectionName: 'credit_1', questionId: String(q1Id) }],
+        answers: { [String(q1Id)]: 'A' },
+      },
+      { cookie: aliceCookie }
+    );
+    expect(aliceSubmit.status).toBe(201);
+    expect(aliceSubmit.data.attempt.userId).toBe(aliceCheck.data.user.userId);
+    expect(aliceSubmit.data.attempt.userName).toBe('Alice Verma');
+
+    // Alice only sees her own attempt (not the pre-seeded legacy record)
+    const aliceHist = await requestApp(app, 'GET', '/api/test-history', null, {
+      cookie: aliceCookie,
+    });
+    expect(aliceHist.data.history).toHaveLength(1);
+    expect(aliceHist.data.history[0].userName).toBe('Alice Verma');
+
+    // Switch User: logout Alice -> create Bob
+    await requestApp(app, 'POST', '/api/user/logout', null, { cookie: aliceCookie });
+    const aliceAfterSwitch = await requestApp(app, 'GET', '/api/user/session', null, {
+      cookie: aliceCookie,
+    });
+    expect(aliceAfterSwitch.data.authenticated).toBe(false);
+
+    const bobStart = await requestApp(app, 'POST', '/api/user/session', {
+      fullName: 'Bob Nair',
+    });
+    const bobCookie = extractUserCookie(bobStart);
+
+    // Bob cannot view Alice's history or individual attempt
+    const bobHist = await requestApp(app, 'GET', '/api/test-history', null, {
+      cookie: bobCookie,
+    });
+    expect(bobHist.data.history).toHaveLength(0);
+
+    const bobPeekAlice = await requestApp(
+      app,
+      'GET',
+      `/api/test-history/${aliceSubmit.data.attempt.id}`,
+      null,
+      { cookie: bobCookie }
+    );
+    expect(bobPeekAlice.status).toBe(404);
+
+    // Admin sees ALL users (Alice + Legacy / Unknown User) and can filter by userName & credit
+    const adminLogin = await requestApp(app, 'POST', '/api/admin/login', {
+      password: getDailyAdminPassword(),
+    });
+    const adminAuth = { Authorization: `Bearer ${adminLogin.data.token}` };
+
+    const allHist = await requestApp(app, 'GET', '/api/admin/test-history', null, adminAuth);
+    expect(allHist.status).toBe(200);
+    expect(allHist.data.history).toHaveLength(2);
+    expect(allHist.data.history.some((h) => h.userName === 'Legacy / Unknown User')).toBe(true);
+    expect(allHist.data.history.some((h) => h.userName === 'Alice Verma')).toBe(true);
+
+    const filteredAlice = await requestApp(
+      app,
+      'GET',
+      '/api/admin/test-history?userName=Alice',
+      null,
+      adminAuth
+    );
+    expect(filteredAlice.data.history).toHaveLength(1);
+    expect(filteredAlice.data.history[0].userName).toBe('Alice Verma');
   });
 });
