@@ -126,7 +126,7 @@ export default function AdminAnnouncementsPage({
               Announcement Banners (ImgBB Cloud)
             </h2>
             <p className="text-xs text-slate-500 sm:text-sm">
-              Upload rectangular banner images displayed at the top of the user Dashboard. Wide aspect ratio (e.g. 16:5 / 1200×360) looks best.
+              Upload 16:9 widescreen banner images displayed at the top of the user Dashboard (e.g. 1280×720 or 1920×1080). Multiple banners auto-advance every 3 seconds.
             </p>
           </div>
         </div>
@@ -207,11 +207,11 @@ export default function AdminAnnouncementsPage({
           </div>
 
           {previewUrl && (
-            <div className="overflow-hidden rounded-2xl border border-slate-200">
+            <div className="max-w-xl overflow-hidden rounded-2xl border border-slate-200">
               <img
                 src={previewUrl}
                 alt="Banner preview"
-                className="h-40 w-full object-cover sm:h-52"
+                className="aspect-video w-full object-cover"
               />
             </div>
           )}
@@ -242,7 +242,7 @@ export default function AdminAnnouncementsPage({
                 <img
                   src={item.imageUrl}
                   alt={item.title || 'Announcement'}
-                  className="h-36 w-full object-cover sm:h-48"
+                  className="aspect-video w-full object-cover"
                 />
                 <div className="flex flex-wrap items-center justify-between gap-3 p-3.5 sm:px-4">
                   <div className="min-w-0">
