@@ -14,6 +14,7 @@ export const RESERVED_COLLECTIONS = new Set([
   'admin_audit_logs',
   'users',
   'user_sessions',
+  'platform_users',
 ]);
 
 export function isValidCollectionName(name) {
@@ -55,7 +56,26 @@ export async function connectToDatabase() {
 
   await client.connect();
   dbInstance = client.db(dbName);
+  await ensurePlatformIndexes(dbInstance);
   return dbInstance;
+}
+
+let indexesEnsured = false;
+
+async function ensurePlatformIndexes(database) {
+  if (indexesEnsured || !database) return;
+  indexesEnsured = true;
+  try {
+    const platformUsers = database.collection('platform_users');
+    await Promise.all([
+      platformUsers.createIndex({ userId: 1 }, { unique: true, sparse: true }),
+      platformUsers.createIndex({ emailLower: 1 }, { unique: true, sparse: true }),
+      platformUsers.createIndex({ usernameLower: 1 }, { unique: true, sparse: true }),
+    ]);
+  } catch (err) {
+    // Non-fatal if legacy test mocks or existing duplicate states prevent creation
+    console.warn('Platform index check warning:', err?.message || 'Index skipped');
+  }
 }
 
 export function getMongoClient() {
@@ -98,6 +118,11 @@ export async function getUsersCollection() {
 export async function getUserSessionsCollection() {
   const db = await connectToDatabase();
   return db.collection('user_sessions');
+}
+
+export async function getPlatformUsersCollection() {
+  const db = await connectToDatabase();
+  return db.collection('platform_users');
 }
 
 export async function closeDatabase() {

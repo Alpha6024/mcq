@@ -7,6 +7,7 @@ import {
   evaluateTestSubmission,
 } from '../utils/questionMapper.js';
 import { resolveAuthenticatedUser } from '../utils/userAuth.js';
+import { canViewBank, normalizeVisibility } from '../utils/bankAccess.js';
 
 function escapeRegex(value) {
   return String(value).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
@@ -21,15 +22,22 @@ function toMongoIds(ids) {
   return ids.map(toMongoId);
 }
 
-function mapCreditMeta(doc, liveCount = null) {
+function mapCreditMeta(doc, liveCount = null, authUser = null) {
   return {
+    bankId: doc.bankId || `bank_${doc.collectionName}`,
     collectionName: doc.collectionName,
     displayName: doc.displayName || doc.collectionName,
     category: doc.category || 'General',
     description: doc.description || '',
+    visibility: normalizeVisibility(doc.visibility),
+    importMethod: doc.importMethod || 'manual',
+    ownerUserId: doc.ownerUserId || 'system_admin',
+    ownerUsername: doc.ownerUsername || 'Platform Admin',
+    isOwner: Boolean(authUser && doc.ownerUserId === authUser.userId),
     questionCount: liveCount !== null ? liveCount : Number(doc.questionCount) || 0,
     legacyCreditId: doc.legacyCreditId ?? null,
     createdAt: doc.createdAt || null,
+    updatedAt: doc.updatedAt || doc.createdAt || null,
     lastImportedAt: doc.lastImportedAt || doc.updatedAt || doc.createdAt || null,
   };
 }
@@ -82,18 +90,32 @@ export function createApiRouter({
 }) {
   const router = express.Router();
 
-  async function listSortedCreditsWithCounts() {
+  async function resolveRequestUser(req) {
+    if (req.authUser) {
+      return {
+        userId: req.authUser.userId,
+        fullName: req.authUser.username || req.authUser.fullName || 'Learner',
+        role: req.authUser.role || 'USER',
+      };
+    }
+    return resolveAuthenticatedUser(req, getUserSessionsCol);
+  }
+
+  async function listSortedCreditsWithCounts(authUser = null, { includeAll = false } = {}) {
     const creditsCol = await getCreditsCol();
     const metaDocs = await creditsCol.find({}).toArray();
+    const visibleDocs = includeAll
+      ? metaDocs
+      : metaDocs.filter((meta) => canViewBank(meta, authUser));
 
     const enriched = await Promise.all(
-      metaDocs.map(async (meta) => {
+      visibleDocs.map(async (meta) => {
         if (!isValidCollectionName(meta.collectionName)) {
-          return mapCreditMeta(meta, 0);
+          return mapCreditMeta(meta, 0, authUser);
         }
         const col = await getCollection(meta.collectionName);
         const count = await col.countDocuments({});
-        return mapCreditMeta(meta, count);
+        return mapCreditMeta(meta, count, authUser);
       })
     );
 
@@ -103,7 +125,7 @@ export function createApiRouter({
   // Health check
   router.get('/health', async (_req, res, next) => {
     try {
-      const credits = await listSortedCreditsWithCounts();
+      const credits = await listSortedCreditsWithCounts(null, { includeAll: true });
       const totalQuestions = credits.reduce((sum, c) => sum + c.questionCount, 0);
       res.json({
         ok: true,
@@ -117,9 +139,9 @@ export function createApiRouter({
   });
 
   // GET /api/credits
-  router.get('/credits', async (_req, res, next) => {
+  router.get('/credits', async (req, res, next) => {
     try {
-      const credits = await listSortedCreditsWithCounts();
+      const credits = await listSortedCreditsWithCounts(req.authUser || null);
       res.json({ total: credits.length, credits });
     } catch (err) {
       next(err);
@@ -127,9 +149,9 @@ export function createApiRouter({
   });
 
   // GET /api/credits/stats
-  router.get('/credits/stats', async (_req, res, next) => {
+  router.get('/credits/stats', async (req, res, next) => {
     try {
-      const credits = await listSortedCreditsWithCounts();
+      const credits = await listSortedCreditsWithCounts(req.authUser || null);
       const totalQuestions = credits.reduce((sum, c) => sum + c.questionCount, 0);
       const creditsAvailable = credits.filter((c) => c.questionCount > 0).length;
       const totalCredits = credits.length;
@@ -171,13 +193,18 @@ export function createApiRouter({
       if (!creditMeta) {
         return res.status(404).json({ error: `Credit "${collectionName}" not found.` });
       }
+      if (!canViewBank(creditMeta, req.authUser || null)) {
+        return res.status(403).json({
+          error: 'Forbidden: You do not have permission to access this private question bank.',
+        });
+      }
 
       const col = await getCollection(collectionName);
       const docs = await col.find({}).sort({ questionNumber: 1, _id: 1 }).toArray();
       const questions = docs.map((doc) => mapQuestionForQuiz(doc, creditMeta));
 
       return res.json({
-        credit: mapCreditMeta(creditMeta, questions.length),
+        credit: mapCreditMeta(creditMeta, questions.length, req.authUser || null),
         total: questions.length,
         questions,
       });
@@ -199,13 +226,22 @@ export function createApiRouter({
       }
 
       const creditsCol = await getCreditsCol();
-      const targetCredits = targetColName
+      const targetCreditsRaw = targetColName
         ? await creditsCol.find({ collectionName: targetColName }).toArray()
         : sortCredits(await creditsCol.find({}).toArray());
 
-      if (targetColName && targetCredits.length === 0) {
+      if (targetColName && targetCreditsRaw.length === 0) {
         return res.status(404).json({ error: `Credit "${targetColName}" not found.` });
       }
+      if (targetColName && !canViewBank(targetCreditsRaw[0], req.authUser || null)) {
+        return res.status(403).json({
+          error: 'Forbidden: You do not have permission to search this private question bank.',
+        });
+      }
+
+      const targetCredits = targetCreditsRaw.filter((m) =>
+        canViewBank(m, req.authUser || null)
+      );
 
       let filter = {};
       if (q) {
@@ -258,8 +294,11 @@ export function createApiRouter({
       }
 
       const creditsCol = await getCreditsCol();
-      const allCredits = sortCredits(await creditsCol.find({}).toArray());
-      const creditMap = new Map(allCredits.map((c) => [c.collectionName, c]));
+      const allCreditsRaw = sortCredits(await creditsCol.find({}).toArray());
+      const creditMap = new Map(allCreditsRaw.map((c) => [c.collectionName, c]));
+      const visibleCredits = allCreditsRaw.filter((c) =>
+        canViewBank(c, req.authUser || null)
+      );
 
       const collected = [];
       let collectionName = null;
@@ -280,6 +319,11 @@ export function createApiRouter({
         const meta = creditMap.get(requestedCol);
         if (!meta) {
           return res.status(404).json({ error: `Credit "${requestedCol}" not found.` });
+        }
+        if (!canViewBank(meta, req.authUser || null)) {
+          return res.status(403).json({
+            error: 'Forbidden: You do not have permission to start a test on this private question bank.',
+          });
         }
 
         collectionName = requestedCol;
@@ -306,17 +350,22 @@ export function createApiRouter({
             if (!meta) {
               return res.status(404).json({ error: `Credit "${name}" not found.` });
             }
+            if (!canViewBank(meta, req.authUser || null)) {
+              return res.status(403).json({
+                error: `Forbidden: Question bank "${meta.displayName || name}" is private.`,
+              });
+            }
             targetMetas.push(meta);
           }
         } else {
-          targetMetas = allCredits;
+          targetMetas = visibleCredits;
         }
 
         collectionNames = targetMetas.map((m) => m.collectionName);
         modeLabel =
-          requestedList.length > 0 && requestedList.length < allCredits.length
+          requestedList.length > 0 && requestedList.length < visibleCredits.length
             ? `Mixed Test (${targetMetas.map((m) => m.displayName).join(', ')})`
-            : 'All Credits Mixed Test';
+            : 'All Question Banks Mixed Test';
 
         for (const meta of targetMetas) {
           if (!isValidCollectionName(meta.collectionName)) continue;
@@ -349,6 +398,11 @@ export function createApiRouter({
 
         for (const [colName, idSet] of byCollection.entries()) {
           const meta = creditMap.get(colName) || { collectionName: colName, displayName: colName };
+          if (creditMap.has(colName) && !canViewBank(meta, req.authUser || null)) {
+            return res.status(403).json({
+              error: `Forbidden: Question bank "${meta.displayName || colName}" is private.`,
+            });
+          }
           const col = await getCollection(colName);
           const docs = await col.find({ _id: { $in: toMongoIds(Array.from(idSet)) } }).toArray();
           for (const doc of docs) {
@@ -402,6 +456,11 @@ export function createApiRouter({
 
       const creditsCol = await getCreditsCol();
       const creditMeta = await creditsCol.findOne({ collectionName });
+      if (creditMeta && !canViewBank(creditMeta, req.authUser || null)) {
+        return res.status(403).json({
+          error: 'Forbidden: You do not have permission to access this private question bank.',
+        });
+      }
       const col = await getCollection(collectionName);
       const doc = await col.findOne({ _id: toMongoId(questionId) });
 
@@ -438,10 +497,10 @@ export function createApiRouter({
   // POST /api/tests/submit
   router.post('/tests/submit', async (req, res, next) => {
     try {
-      const userSession = await resolveAuthenticatedUser(req, getUserSessionsCol);
+      const userSession = await resolveRequestUser(req);
       if (!userSession) {
         return res.status(401).json({
-          error: 'Please enter your name to start a test session before submitting.',
+          error: 'Please sign in before submitting your test.',
         });
       }
 
@@ -492,6 +551,12 @@ export function createApiRouter({
 
       const fetchedMap = new Map();
       for (const [colName, ids] of byCol.entries()) {
+        const meta = creditMap.get(colName);
+        if (meta && !canViewBank(meta, req.authUser || null)) {
+          return res.status(403).json({
+            error: `Forbidden: Question bank "${meta.displayName || colName}" is private.`,
+          });
+        }
         const col = await getCollection(colName);
         const docs = await col.find({ _id: { $in: toMongoIds(ids) } }).toArray();
         for (const doc of docs) {
@@ -579,7 +644,7 @@ export function createApiRouter({
   // GET /api/test-history (scoped strictly to authenticated test-taker)
   router.get('/test-history', async (req, res, next) => {
     try {
-      const userSession = await resolveAuthenticatedUser(req, getUserSessionsCol);
+      const userSession = await resolveRequestUser(req);
       if (!userSession) {
         return res.status(401).json({ error: 'Test-taker session required.' });
       }
@@ -603,7 +668,7 @@ export function createApiRouter({
   // GET /api/test-history/:id (scoped strictly to authenticated test-taker)
   router.get('/test-history/:id', async (req, res, next) => {
     try {
-      const userSession = await resolveAuthenticatedUser(req, getUserSessionsCol);
+      const userSession = await resolveRequestUser(req);
       if (!userSession) {
         return res.status(401).json({ error: 'Test-taker session required.' });
       }
@@ -631,7 +696,7 @@ export function createApiRouter({
   // DELETE /api/test-history/:id (scoped strictly to authenticated test-taker)
   router.delete('/test-history/:id', async (req, res, next) => {
     try {
-      const userSession = await resolveAuthenticatedUser(req, getUserSessionsCol);
+      const userSession = await resolveRequestUser(req);
       if (!userSession) {
         return res.status(401).json({ error: 'Test-taker session required.' });
       }
@@ -659,7 +724,7 @@ export function createApiRouter({
   // DELETE /api/test-history (scoped strictly to authenticated test-taker)
   router.delete('/test-history', async (req, res, next) => {
     try {
-      const userSession = await resolveAuthenticatedUser(req, getUserSessionsCol);
+      const userSession = await resolveRequestUser(req);
       if (!userSession) {
         return res.status(401).json({ error: 'Test-taker session required.' });
       }

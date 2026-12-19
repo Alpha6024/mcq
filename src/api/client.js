@@ -1,3 +1,5 @@
+import { getAuthAccessToken } from '../lib/supabaseClient.js';
+
 const RAW_API_ORIGIN = (import.meta.env.VITE_API_BASE_URL || '')
   .trim()
   .replace(/\/+$/, '')
@@ -31,15 +33,23 @@ export function setStoredAdminToken(token) {
 }
 
 async function requestJson(path, options = {}, { useAdminAuth = false } = {}) {
+  const isFormData = typeof FormData !== 'undefined' && options.body instanceof FormData;
   const headers = {
-    'Content-Type': 'application/json',
+    ...(isFormData ? {} : { 'Content-Type': 'application/json' }),
     ...(options.headers || {}),
   };
 
   if (useAdminAuth) {
-    const token = getStoredAdminToken();
-    if (token) {
-      headers.Authorization = `Bearer ${token}`;
+    const adminToken = getStoredAdminToken();
+    const userToken = getAuthAccessToken();
+    const bearer = adminToken || userToken;
+    if (bearer) {
+      headers.Authorization = `Bearer ${bearer}`;
+    }
+  } else {
+    const userToken = getAuthAccessToken();
+    if (userToken) {
+      headers.Authorization = `Bearer ${userToken}`;
     }
   }
 
@@ -59,7 +69,127 @@ async function requestJson(path, options = {}, { useAdminAuth = false } = {}) {
   return data;
 }
 
-// --- Test-Taker Profile & Session APIs (HttpOnly cookie) ---
+// --- Supabase Auth & Profile APIs ---
+
+export function fetchAuthConfigApi() {
+  return requestJson('/auth/config');
+}
+
+export function checkRegistrationApi({ username, email, password }) {
+  return requestJson('/auth/check-registration', {
+    method: 'POST',
+    body: JSON.stringify({ username, email, password }),
+  });
+}
+
+export function syncAuthUserApi({ username = '' } = {}) {
+  return requestJson('/auth/sync', {
+    method: 'POST',
+    body: JSON.stringify({ username }),
+  });
+}
+
+export function fetchAuthMeApi() {
+  return requestJson('/auth/me');
+}
+
+export function updateUsernameApi(username) {
+  return requestJson('/auth/profile', {
+    method: 'PATCH',
+    body: JSON.stringify({ username }),
+  });
+}
+
+export function logoutAuthApi() {
+  return requestJson('/auth/logout', {
+    method: 'POST',
+  });
+}
+
+// --- User Question Bank CRUD & Grok AI PDF Extraction APIs ---
+
+export function fetchMyBanksApi() {
+  return requestJson('/banks/mine');
+}
+
+export function createBankApi({
+  displayName,
+  collectionName = '',
+  category = 'General',
+  description = '',
+  visibility = 'PUBLIC',
+  importMethod = 'manual',
+  questions = [],
+}) {
+  return requestJson('/banks', {
+    method: 'POST',
+    body: JSON.stringify({
+      displayName,
+      collectionName,
+      category,
+      description,
+      visibility,
+      importMethod,
+      questions,
+    }),
+  });
+}
+
+export function extractPdfWithGrokApi(file, { displayName = '', category = '', description = '' } = {}) {
+  const formData = new FormData();
+  formData.append('pdf', file);
+  if (displayName) formData.append('displayName', displayName);
+  if (category) formData.append('category', category);
+  if (description) formData.append('description', description);
+  return requestJson('/banks/extract-pdf', {
+    method: 'POST',
+    body: formData,
+  });
+}
+
+export function fetchManageBankApi(collectionName) {
+  return requestJson(`/banks/${encodeURIComponent(collectionName)}/manage`);
+}
+
+export function updateBankMetaApi(collectionName, updates) {
+  return requestJson(`/banks/${encodeURIComponent(collectionName)}`, {
+    method: 'PATCH',
+    body: JSON.stringify(updates),
+  });
+}
+
+export function importIntoBankApi(collectionName, { questions, confirmAppend = false }) {
+  return requestJson(`/banks/${encodeURIComponent(collectionName)}/import`, {
+    method: 'POST',
+    body: JSON.stringify({ questions, confirmAppend }),
+  });
+}
+
+export function updateQuestionInBankApi(collectionName, questionId, payload) {
+  return requestJson(
+    `/banks/${encodeURIComponent(collectionName)}/questions/${encodeURIComponent(questionId)}`,
+    {
+      method: 'PUT',
+      body: JSON.stringify(payload),
+    }
+  );
+}
+
+export function deleteQuestionInBankApi(collectionName, questionNumber, questionId = null) {
+  const query = questionId ? `?id=${encodeURIComponent(questionId)}` : '';
+  return requestJson(
+    `/banks/${encodeURIComponent(collectionName)}/questions/${encodeURIComponent(questionNumber)}${query}`,
+    { method: 'DELETE' }
+  );
+}
+
+export function deleteBankApi(collectionName) {
+  return requestJson(`/banks/${encodeURIComponent(collectionName)}`, {
+    method: 'DELETE',
+  });
+}
+
+// --- Test-Taker Profile & Session APIs (HttpOnly cookie fallback) ---
 
 export function fetchUserSessionApi() {
   return requestJson('/user/session');
@@ -247,4 +377,44 @@ export function adminFetchTestHistoryDetailApi(id) {
     {},
     { useAdminAuth: true }
   );
+}
+
+export function sendPresenceHeartbeatApi({ status = 'online', activity = 'Active' } = {}) {
+  return requestJson('/auth/heartbeat', {
+    method: 'POST',
+    body: JSON.stringify({ status, activity }),
+  });
+}
+
+export function adminFetchAllBanksApi({ q = '', owner = '', visibility = 'ALL' } = {}) {
+  const params = new URLSearchParams();
+  if (q) params.set('q', q);
+  if (owner) params.set('owner', owner);
+  if (visibility && visibility !== 'ALL') params.set('visibility', visibility);
+  const qs = params.toString();
+  return requestJson(`/admin/banks${qs ? `?${qs}` : ''}`, {}, { useAdminAuth: true });
+}
+
+export function adminFetchUsersApi() {
+  return requestJson('/admin/users', {}, { useAdminAuth: true });
+}
+
+export function adminFetchUserDetailApi(userId) {
+  return requestJson(
+    `/admin/users/${encodeURIComponent(userId)}`,
+    {},
+    { useAdminAuth: true }
+  );
+}
+
+export function adminDeleteUserApi(userId) {
+  return requestJson(
+    `/admin/users/${encodeURIComponent(userId)}`,
+    { method: 'DELETE' },
+    { useAdminAuth: true }
+  );
+}
+
+export function adminFetchPresenceApi() {
+  return requestJson('/admin/presence', {}, { useAdminAuth: true });
 }

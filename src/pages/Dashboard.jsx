@@ -8,6 +8,10 @@ import {
   Award,
   ArrowRight,
   RefreshCw,
+  Globe,
+  Lock,
+  PlusCircle,
+  FolderKanban,
 } from 'lucide-react';
 import { formatDateTime } from '../utils/formatters.js';
 
@@ -18,6 +22,8 @@ export default function Dashboard({
   onRefresh,
   onStartTest,
   onManageBank,
+  onCreateBank,
+  onOpenMyBanks,
   onViewHistory,
   onViewAttemptDetail,
 }) {
@@ -62,6 +68,28 @@ export default function Dashboard({
               <Database className="h-4 w-4 shrink-0" />
               <span>Question Bank</span>
             </button>
+
+            {onCreateBank && (
+              <button
+                type="button"
+                onClick={onCreateBank}
+                className="inline-flex min-h-[44px] items-center justify-center gap-2 rounded-xl border border-indigo-200 bg-indigo-50 px-4 py-2.5 text-sm font-semibold text-indigo-700 transition hover:bg-indigo-100"
+              >
+                <PlusCircle className="h-4 w-4 shrink-0" />
+                <span>Create Bank</span>
+              </button>
+            )}
+
+            {onOpenMyBanks && (
+              <button
+                type="button"
+                onClick={onOpenMyBanks}
+                className="inline-flex min-h-[44px] items-center justify-center gap-2 rounded-xl border border-slate-300 bg-white px-4 py-2.5 text-sm font-semibold text-slate-700 transition hover:bg-slate-50"
+              >
+                <FolderKanban className="h-4 w-4 shrink-0" />
+                <span>My Banks</span>
+              </button>
+            )}
 
             <button
               type="button"
@@ -165,7 +193,34 @@ export default function Dashboard({
                       </span>
                     </div>
 
-                    <div className="mt-3">
+                    <div className="mt-2.5 flex flex-wrap items-center gap-1.5">
+                      <span
+                        className={`inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[11px] font-semibold ${
+                          credit.visibility === 'PRIVATE'
+                            ? 'bg-amber-50 text-amber-800'
+                            : 'bg-slate-100 text-slate-600'
+                        }`}
+                      >
+                        {credit.visibility === 'PRIVATE' ? (
+                          <>
+                            <Lock className="h-3 w-3" />
+                            <span>Private</span>
+                          </>
+                        ) : (
+                          <>
+                            <Globe className="h-3 w-3" />
+                            <span>Public</span>
+                          </>
+                        )}
+                      </span>
+                      {credit.ownerUsername && (
+                        <span className="truncate text-[11px] text-slate-500">
+                          by @{credit.ownerUsername}
+                        </span>
+                      )}
+                    </div>
+
+                    <div className="mt-2.5">
                       <p className="text-2xl font-bold text-slate-900">{count}</p>
                       <p className="text-xs text-slate-500 sm:text-sm">
                         {hasQuestions

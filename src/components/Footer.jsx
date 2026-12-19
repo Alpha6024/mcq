@@ -14,14 +14,14 @@ export default function Footer({
           {currentUser && (
             <span className="inline-flex items-center gap-1.5 text-slate-500">
               <UserRound className="h-3.5 w-3.5" />
-              <span>{currentUser.fullName}</span>
+              <span>{currentUser.username || currentUser.fullName}</span>
               <span aria-hidden="true">•</span>
               <button
                 type="button"
                 onClick={onSwitchUser}
                 className="font-medium text-indigo-600 hover:text-indigo-700 hover:underline"
               >
-                Switch User
+                Sign Out
               </button>
             </span>
           )}

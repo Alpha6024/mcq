@@ -36,7 +36,7 @@ export function extractUserTokenFromRequest(req) {
 }
 
 function isHttpsRequest(req) {
-  if (req?.secure) return true;
+  if (req?.socket?.encrypted) return true;
   const proto = String(req?.headers?.['x-forwarded-proto'] || '').toLowerCase();
   return proto.includes('https');
 }

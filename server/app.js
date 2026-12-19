@@ -12,11 +12,20 @@ import {
   getAdminAuditCollection,
   getUsersCollection,
   getUserSessionsCollection,
+  getPlatformUsersCollection,
 } from './db/mongo.js';
 import { createApiRouter } from './routes/api.js';
 import { createAdminRouter } from './routes/admin.js';
 import { createUserRouter } from './routes/user.js';
+import { createAuthRouter } from './routes/auth.js';
+import { createBanksRouter } from './routes/banks.js';
 import { createLoginRateLimiter } from './utils/adminAuth.js';
+import {
+  createOptionalSupabaseAuth,
+  createRequireSupabaseAuth,
+  defaultVerifySupabaseToken,
+} from './utils/supabaseAuth.js';
+import { getSupabaseConfig } from './config/env.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -33,6 +42,17 @@ export function createApp({
   getAuditCol = getAdminAuditCollection,
   getUsersCol = getUsersCollection,
   getUserSessionsCol = getUserSessionsCollection,
+  getPlatformUsersCol = getPlatformUsersCollection,
+  verifyAccessToken = defaultVerifySupabaseToken,
+  extractPdfWithGrok,
+  getAuthPublicConfig = () => {
+    const cfg = getSupabaseConfig();
+    return {
+      supabaseUrl: cfg.url,
+      supabaseAnonKey: cfg.anonKey,
+      bootstrapAdminEmail: cfg.bootstrapAdminEmail,
+    };
+  },
   rateLimiter = createLoginRateLimiter(),
   serveStatic = true,
 } = {}) {
@@ -40,6 +60,40 @@ export function createApp({
 
   app.use(cors({ origin: true, credentials: true }));
   app.use(express.json({ limit: '5mb' }));
+
+  const getBootstrapAdminEmail = () => getAuthPublicConfig().bootstrapAdminEmail || '';
+
+  const optionalAuth = createOptionalSupabaseAuth({
+    getPlatformUsersCol,
+    verifyAccessToken,
+    getBootstrapAdminEmail,
+  });
+
+  const requireAuth = createRequireSupabaseAuth({
+    getPlatformUsersCol,
+    verifyAccessToken,
+    getBootstrapAdminEmail,
+  });
+
+  app.use(
+    '/api/auth',
+    createAuthRouter({
+      getPlatformUsersCol,
+      verifyAccessToken,
+      getAuthPublicConfig,
+    })
+  );
+
+  app.use(
+    '/api/banks',
+    createBanksRouter({
+      getDb,
+      getCreditsCol,
+      getCollection,
+      requireAuth,
+      ...(extractPdfWithGrok ? { extractPdfWithGrok } : {}),
+    })
+  );
 
   app.use(
     '/api/user',
@@ -51,6 +105,7 @@ export function createApp({
 
   app.use(
     '/api/admin',
+    optionalAuth,
     createAdminRouter({
       getDb,
       getCreditsCol,
@@ -58,12 +113,14 @@ export function createApp({
       getHistoryCol,
       getSessionsCol,
       getAuditCol,
+      getPlatformUsersCol,
       rateLimiter,
     })
   );
 
   app.use(
     '/api',
+    optionalAuth,
     createApiRouter({
       getCreditsCol,
       getCollection,

@@ -55,3 +55,47 @@ export function getMongoConfig() {
     port: Number(process.env.PORT) || 5000,
   };
 }
+
+/**
+ * Load Supabase configuration from atlas-credentials.env or process environment.
+ * Note: serviceRoleKey must NEVER be sent to frontend clients.
+ */
+export function getSupabaseConfig() {
+  loadAtlasEnv();
+
+  const url = (process.env.SUPABASE_URL || process.env.VITE_SUPABASE_URL || '').trim();
+  const anonKey = (
+    process.env.SUPABASE_ANON_KEY ||
+    process.env.VITE_SUPABASE_ANON_KEY ||
+    ''
+  ).trim();
+  const serviceRoleKey = (process.env.SUPABASE_SERVICE_ROLE_KEY || '').trim();
+  const bootstrapAdminEmail = (process.env.BOOTSTRAP_ADMIN_EMAIL || '')
+    .trim()
+    .toLowerCase();
+
+  return {
+    url,
+    anonKey,
+    serviceRoleKey,
+    bootstrapAdminEmail,
+    configured: Boolean(url && (serviceRoleKey || anonKey)),
+  };
+}
+
+/**
+ * Load Grok API configuration (server-only).
+ */
+export function getGrokConfig() {
+  loadAtlasEnv();
+
+  return {
+    apiKey: (process.env.GROK_API_KEY || '').trim(),
+    model: (process.env.GROK_MODEL || 'grok-3-mini').trim(),
+  };
+}
+
+export function getFrontendOrigin() {
+  loadAtlasEnv();
+  return (process.env.FRONTEND_ORIGIN || '').trim();
+}

@@ -1,9 +1,21 @@
-import { BookOpen, Database, PlayCircle, History, ShieldCheck, LogOut, ArrowLeft } from 'lucide-react';
+import {
+  BookOpen,
+  Database,
+  PlayCircle,
+  History,
+  ShieldCheck,
+  LogOut,
+  ArrowLeft,
+  FolderKanban,
+  PlusCircle,
+} from 'lucide-react';
 import { VIEWS } from '../constants/credits.js';
 import SoundSettingsControl from './SoundSettingsControl.jsx';
 
 const NAV_ITEMS = [
   { id: VIEWS.DASHBOARD, label: 'Dashboard', icon: BookOpen },
+  { id: VIEWS.MY_BANKS, label: 'My Banks', icon: FolderKanban },
+  { id: VIEWS.CREATE_BANK, label: 'Create', icon: PlusCircle },
   { id: VIEWS.BANK, label: 'Question Bank', icon: Database },
   { id: VIEWS.TEST_CONFIG, label: 'Start Test', icon: PlayCircle },
   { id: VIEWS.HISTORY, label: 'History', icon: History },
@@ -15,6 +27,9 @@ export default function Navbar({
   isTestActive,
   isUserGate = false,
   isAdminMode = false,
+  currentUser = null,
+  onSignOut,
+  onOpenAdmin,
   onExitAdminToUser,
   onAdminLogout,
 }) {
@@ -97,14 +112,36 @@ export default function Navbar({
               })}
             </nav>
 
-            {/* Sound Controls & Active Exam Indicator */}
-            <div className="flex items-center gap-2">
+            {/* Sound Controls, User Badge, Admin Entry & Logout */}
+            <div className="flex items-center gap-1.5 sm:gap-2">
               {isTestActive && (
                 <span className="hidden rounded-full bg-indigo-50 px-2.5 py-1 text-xs font-semibold text-indigo-700 sm:inline-block md:hidden">
                   Exam Active
                 </span>
               )}
               <SoundSettingsControl compact={isTestActive} />
+              {!isTestActive && currentUser?.role === 'ADMIN' && onOpenAdmin && (
+                <button
+                  type="button"
+                  onClick={onOpenAdmin}
+                  title="Open Admin Dashboard"
+                  className="inline-flex min-h-[40px] items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-2.5 text-xs font-semibold text-slate-700 hover:bg-slate-50"
+                >
+                  <ShieldCheck className="h-4 w-4 text-slate-800" />
+                  <span className="hidden sm:inline">Admin</span>
+                </button>
+              )}
+              {!isTestActive && currentUser && onSignOut && (
+                <button
+                  type="button"
+                  onClick={onSignOut}
+                  title={`Sign out (${currentUser.username || currentUser.fullName})`}
+                  className="inline-flex min-h-[40px] items-center gap-1.5 rounded-lg border border-slate-200 bg-slate-50 px-2.5 text-xs font-semibold text-slate-700 hover:bg-red-50 hover:border-red-200 hover:text-red-700"
+                >
+                  <LogOut className="h-4 w-4" />
+                  <span className="hidden sm:inline">Logout</span>
+                </button>
+              )}
             </div>
           </>
         )}
@@ -114,7 +151,7 @@ export default function Navbar({
       {!isTestActive && !isAdminMode && !isUserGate && (
         <nav
           aria-label="Mobile navigation"
-          className="grid grid-cols-4 border-t border-slate-100 bg-white md:hidden"
+          className="grid grid-cols-6 border-t border-slate-100 bg-white md:hidden"
         >
           {NAV_ITEMS.map((item) => {
             const Icon = item.icon;

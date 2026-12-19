@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import express from 'express';
 import { ObjectId } from 'mongodb';
 import { isValidCollectionName, RESERVED_COLLECTIONS } from '../db/mongo.js';
@@ -14,6 +15,12 @@ import {
 } from '../utils/adminAuth.js';
 import { validateImportQuestionsBatch } from '../utils/importValidator.js';
 import { mapQuestionForManagement } from '../utils/questionMapper.js';
+import { normalizeVisibility } from '../utils/bankAccess.js';
+import {
+  computeEffectiveActivityStatus,
+  deleteSupabaseAuthUser,
+  toPublicPlatformUser,
+} from '../utils/supabaseAuth.js';
 import { mapHistorySummary } from './api.js';
 
 function setSessionCookie(res, token, expiresAt) {
@@ -45,10 +52,39 @@ export function createAdminRouter({
   getHistoryCol,
   getSessionsCol,
   getAuditCol,
+  getPlatformUsersCol,
+  deleteAuthUser = deleteSupabaseAuthUser,
   rateLimiter = createLoginRateLimiter(),
 }) {
   const router = express.Router();
-  const requireAdmin = createRequireAdminMiddleware(getSessionsCol);
+  const legacyRequireAdmin = createRequireAdminMiddleware(getSessionsCol);
+  const requireAdmin = async (req, res, next) => {
+    if (req.authUser?.role === 'ADMIN') {
+      req.adminSession = {
+        userId: req.authUser.userId,
+        username: req.authUser.username,
+        expiresAt: null,
+      };
+      return next();
+    }
+
+    // Intercept 401 when authenticated as a normal USER without admin cookie
+    const fakeRes = {
+      status(code) {
+        this._status = code;
+        return this;
+      },
+      json(body) {
+        if (this._status === 401 && req.authUser) {
+          return res.status(403).json({
+            error: 'Forbidden: Administrator permissions required.',
+          });
+        }
+        return res.status(this._status || 401).json(body);
+      },
+    };
+    return legacyRequireAdmin(req, fakeRes, next);
+  };
 
   // POST /api/admin/login
   router.post('/login', async (req, res, next) => {
@@ -171,11 +207,17 @@ export function createAdminRouter({
       }
 
       const now = new Date().toISOString();
+      const visibility = normalizeVisibility(req.body?.visibility);
       const creditDoc = {
+        bankId: crypto.randomUUID ? crypto.randomUUID() : `bank_${collectionName}`,
         collectionName,
         displayName,
         category,
         description,
+        visibility,
+        importMethod: 'manual',
+        ownerUserId: req.authUser?.userId || 'system_admin',
+        ownerUsername: req.authUser?.username || 'Platform Admin',
         questionCount: 0,
         createdAt: now,
         updatedAt: now,
@@ -506,6 +548,304 @@ export function createAdminRouter({
       return res.json({
         attempt: mapHistorySummary(doc),
         evaluation: doc.resultsSnapshot || null,
+      });
+    } catch (err) {
+      return next(err);
+    }
+  });
+
+  // GET /api/admin/banks - All question banks across all owners (PUBLIC + PRIVATE)
+  router.get('/banks', requireAdmin, async (req, res, next) => {
+    try {
+      const q = String(req.query.q || '').trim().toLowerCase();
+      const ownerFilter = String(req.query.owner || '').trim().toLowerCase();
+      const visibilityFilter = String(req.query.visibility || 'ALL').trim().toUpperCase();
+
+      const creditsCol = await getCreditsCol();
+      const allMeta = await creditsCol.find({}).toArray();
+
+      const enriched = await Promise.all(
+        allMeta.map(async (meta) => {
+          let count = Number(meta.questionCount) || 0;
+          if (isValidCollectionName(meta.collectionName)) {
+            const col = await getCollection(meta.collectionName);
+            count = await col.countDocuments({});
+          }
+          return {
+            bankId: meta.bankId || `bank_${meta.collectionName}`,
+            collectionName: meta.collectionName,
+            displayName: meta.displayName || meta.collectionName,
+            category: meta.category || 'General',
+            description: meta.description || '',
+            visibility: normalizeVisibility(meta.visibility),
+            importMethod: meta.importMethod || 'manual',
+            ownerUserId: meta.ownerUserId || 'system_admin',
+            ownerUsername: meta.ownerUsername || 'Platform Admin',
+            questionCount: count,
+            createdAt: meta.createdAt || null,
+            updatedAt: meta.updatedAt || meta.createdAt || null,
+            lastImportedAt: meta.lastImportedAt || null,
+          };
+        })
+      );
+
+      const filtered = enriched
+        .filter((bank) => {
+          if (visibilityFilter !== 'ALL' && bank.visibility !== visibilityFilter) {
+            return false;
+          }
+          if (
+            ownerFilter &&
+            !String(bank.ownerUsername || '').toLowerCase().includes(ownerFilter) &&
+            !String(bank.ownerUserId || '').toLowerCase().includes(ownerFilter)
+          ) {
+            return false;
+          }
+          if (q) {
+            const haystack = `${bank.displayName} ${bank.category} ${bank.description} ${bank.ownerUsername} ${bank.collectionName}`.toLowerCase();
+            if (!haystack.includes(q)) return false;
+          }
+          return true;
+        })
+        .sort((a, b) => new Date(b.createdAt || 0) - new Date(a.createdAt || 0));
+
+      return res.json({
+        total: filtered.length,
+        totalAll: enriched.length,
+        banks: filtered,
+      });
+    } catch (err) {
+      return next(err);
+    }
+  });
+
+  // GET /api/admin/users - List all registered platform users + bank counts + presence
+  router.get('/users', requireAdmin, async (_req, res, next) => {
+    try {
+      if (!getPlatformUsersCol) {
+        return res.json({
+          total: 0,
+          summary: { totalRegistered: 0, onlineCount: 0, idleCount: 0, offlineCount: 0 },
+          users: [],
+        });
+      }
+
+      const [platformUsersCol, creditsCol] = await Promise.all([
+        getPlatformUsersCol(),
+        getCreditsCol(),
+      ]);
+
+      const [userDocs, bankDocs] = await Promise.all([
+        platformUsersCol.find({}).sort({ createdAt: -1 }).toArray(),
+        creditsCol.find({}).toArray(),
+      ]);
+
+      const bankCountsByOwner = new Map();
+      for (const b of bankDocs) {
+        const ownerId = b.ownerUserId || 'system_admin';
+        bankCountsByOwner.set(ownerId, (bankCountsByOwner.get(ownerId) || 0) + 1);
+      }
+
+      const nowMs = Date.now();
+      let onlineCount = 0;
+      let idleCount = 0;
+      let offlineCount = 0;
+
+      const users = userDocs.map((u) => {
+        const pub = toPublicPlatformUser(u, nowMs);
+        if (pub.activityStatus === 'online') onlineCount += 1;
+        else if (pub.activityStatus === 'idle') idleCount += 1;
+        else offlineCount += 1;
+
+        return {
+          ...pub,
+          bankCount: bankCountsByOwner.get(pub.userId) || 0,
+        };
+      });
+
+      return res.json({
+        total: users.length,
+        summary: {
+          totalRegistered: users.length,
+          onlineCount,
+          idleCount,
+          offlineCount,
+          currentlyActive: onlineCount + idleCount,
+        },
+        users,
+      });
+    } catch (err) {
+      return next(err);
+    }
+  });
+
+  // GET /api/admin/users/:userId - Inspect individual user account + their banks + attempt count
+  router.get('/users/:userId', requireAdmin, async (req, res, next) => {
+    try {
+      if (!getPlatformUsersCol) {
+        return res.status(404).json({ error: 'User store unavailable.' });
+      }
+      const userId = String(req.params.userId || '').trim();
+      const [platformUsersCol, creditsCol, historyCol] = await Promise.all([
+        getPlatformUsersCol(),
+        getCreditsCol(),
+        getHistoryCol(),
+      ]);
+
+      const userDoc = await platformUsersCol.findOne({ userId });
+      if (!userDoc) {
+        return res.status(404).json({ error: 'User account not found.' });
+      }
+
+      const [userBanks, attemptCount] = await Promise.all([
+        creditsCol.find({ ownerUserId: userId }).toArray(),
+        historyCol.countDocuments({ userId }),
+      ]);
+
+      return res.json({
+        user: {
+          ...toPublicPlatformUser(userDoc),
+          bankCount: userBanks.length,
+          attemptCount,
+        },
+        banks: userBanks.map((b) => ({
+          collectionName: b.collectionName,
+          displayName: b.displayName,
+          category: b.category || 'General',
+          visibility: normalizeVisibility(b.visibility),
+          questionCount: Number(b.questionCount) || 0,
+          createdAt: b.createdAt || null,
+        })),
+      });
+    } catch (err) {
+      return next(err);
+    }
+  });
+
+  // DELETE /api/admin/users/:userId - Remove user account (and owned banks) safely
+  router.delete('/users/:userId', requireAdmin, async (req, res, next) => {
+    try {
+      if (!getPlatformUsersCol) {
+        return res.status(404).json({ error: 'User store unavailable.' });
+      }
+      const userId = String(req.params.userId || '').trim();
+      if (!userId) {
+        return res.status(400).json({ error: 'userId is required.' });
+      }
+
+      if (req.adminSession?.userId && req.adminSession.userId === userId) {
+        return res.status(400).json({
+          error: 'You cannot delete your own currently active administrator account.',
+        });
+      }
+
+      const [platformUsersCol, creditsCol] = await Promise.all([
+        getPlatformUsersCol(),
+        getCreditsCol(),
+      ]);
+
+      const userDoc = await platformUsersCol.findOne({ userId });
+      if (!userDoc) {
+        return res.status(404).json({ error: 'User account not found.' });
+      }
+
+      // Delete user's owned question bank collections and metadata (never touch test_history)
+      const ownedBanks = await creditsCol.find({ ownerUserId: userId }).toArray();
+      let deletedBanksCount = 0;
+      for (const bank of ownedBanks) {
+        if (!isValidCollectionName(bank.collectionName)) continue;
+        const col = await getCollection(bank.collectionName);
+        if (typeof col.drop === 'function') {
+          try {
+            await col.drop();
+          } catch (dropErr) {
+            if (dropErr?.code !== 26 && !/ns not found/i.test(String(dropErr?.message || ''))) {
+              throw dropErr;
+            }
+          }
+        } else if (typeof col.deleteMany === 'function') {
+          await col.deleteMany({});
+        }
+        await creditsCol.deleteOne({ collectionName: bank.collectionName });
+        deletedBanksCount += 1;
+      }
+
+      try {
+        await deleteAuthUser(userId);
+      } catch (supaErr) {
+        console.warn('Supabase Auth delete warning:', supaErr?.message);
+      }
+
+      await platformUsersCol.deleteOne({ userId });
+      await logAdminAction(getAuditCol, 'user_deleted', {
+        targetUserId: userId,
+        targetUsername: userDoc.username,
+        deletedBanksCount,
+      });
+
+      return res.json({
+        deleted: true,
+        userId,
+        deletedBanksCount,
+      });
+    } catch (err) {
+      return next(err);
+    }
+  });
+
+  // GET /api/admin/presence - Live active user counts and active users snapshot
+  router.get('/presence', requireAdmin, async (_req, res, next) => {
+    try {
+      if (!getPlatformUsersCol) {
+        return res.json({
+          totalRegistered: 0,
+          currentlyActive: 0,
+          onlineCount: 0,
+          idleCount: 0,
+          offlineCount: 0,
+          activeUsers: [],
+          timestamp: new Date().toISOString(),
+        });
+      }
+
+      const platformUsersCol = await getPlatformUsersCol();
+      const userDocs = await platformUsersCol.find({}).toArray();
+      const nowMs = Date.now();
+
+      const activeUsers = [];
+      let onlineCount = 0;
+      let idleCount = 0;
+      let offlineCount = 0;
+
+      for (const doc of userDocs) {
+        const status = computeEffectiveActivityStatus(doc, nowMs);
+        if (status === 'online') onlineCount += 1;
+        else if (status === 'idle') idleCount += 1;
+        else offlineCount += 1;
+
+        if (status !== 'offline') {
+          activeUsers.push({
+            userId: doc.userId,
+            username: doc.username,
+            email: doc.email,
+            role: doc.role === 'ADMIN' ? 'ADMIN' : 'USER',
+            activityStatus: status,
+            currentActivity: doc.currentActivity || 'Active',
+            lastActiveAt: doc.lastActiveAt || null,
+          });
+        }
+      }
+
+      activeUsers.sort((a, b) => new Date(b.lastActiveAt || 0) - new Date(a.lastActiveAt || 0));
+
+      return res.json({
+        totalRegistered: userDocs.length,
+        currentlyActive: onlineCount + idleCount,
+        onlineCount,
+        idleCount,
+        offlineCount,
+        activeUsers,
+        timestamp: new Date(nowMs).toISOString(),
       });
     } catch (err) {
       return next(err);

@@ -1,9 +1,8 @@
 import { useState, useEffect, useCallback } from 'react';
 import { VIEWS } from './constants/credits.js';
 import {
-  fetchUserSessionApi,
-  createUserSessionApi,
-  logoutUserSessionApi,
+  fetchAuthMeApi,
+  logoutAuthApi,
   fetchCreditsStats,
   fetchTestHistory,
   fetchTestHistoryDetail,
@@ -18,13 +17,17 @@ import {
   getStoredAdminToken,
   setStoredAdminToken,
 } from './api/client.js';
+import { getSupabaseClient, setAuthAccessToken } from './lib/supabaseClient.js';
+import { usePresenceHeartbeat } from './hooks/usePresenceHeartbeat.js';
 import { generateId } from './utils/formatters.js';
 import { soundManager } from './utils/soundManager.js';
 import Navbar from './components/Navbar.jsx';
 import Footer from './components/Footer.jsx';
 import AdminLoginModal from './components/AdminLoginModal.jsx';
-import UserProfileGate from './pages/UserProfileGate.jsx';
+import AuthPage from './pages/AuthPage.jsx';
 import Dashboard from './pages/Dashboard.jsx';
+import MyBanksPage from './pages/MyBanksPage.jsx';
+import CreateQuestionBankPage from './pages/CreateQuestionBankPage.jsx';
 import QuestionBankPage from './pages/QuestionBankPage.jsx';
 import TestConfigPage from './pages/TestConfigPage.jsx';
 import TestRunnerPage from './pages/TestRunnerPage.jsx';
@@ -65,14 +68,33 @@ export default function App() {
       if (silent) setIsRefreshing(true);
       setApiError('');
 
-      const [sessionRes, stats] = await Promise.all([
-        fetchUserSessionApi(),
-        fetchCreditsStats(),
-      ]);
+      let activeUser = null;
+      try {
+        const supabase = await getSupabaseClient();
+        const { data: sessionData } = await supabase.auth.getSession();
+        const token = sessionData?.session?.access_token || '';
+        if (token) {
+          setAuthAccessToken(token);
+          const meRes = await fetchAuthMeApi();
+          if (meRes?.authenticated && meRes.user) {
+            activeUser = meRes.user;
+          }
+        } else {
+          setAuthAccessToken('');
+        }
+      } catch (authErr) {
+        console.warn('Auth bootstrap check:', authErr?.message || authErr);
+        setAuthAccessToken('');
+      }
+
+      const stats = await fetchCreditsStats();
       setCreditStats(stats);
 
-      if (sessionRes?.authenticated && sessionRes.user) {
-        setCurrentUser(sessionRes.user);
+      if (activeUser) {
+        setCurrentUser(activeUser);
+        if (activeUser.role === 'ADMIN') {
+          setIsAdminAuthenticated(true);
+        }
         const historyRes = await fetchTestHistory();
         setTestHistory(historyRes.history || []);
       } else {
@@ -93,6 +115,42 @@ export default function App() {
   useEffect(() => {
     loadInitialData();
 
+    let subscription = null;
+    getSupabaseClient()
+      .then((supabase) => {
+        const { data } = supabase.auth.onAuthStateChange(async (event, session) => {
+          const token = session?.access_token || '';
+          setAuthAccessToken(token);
+
+          if (event === 'SIGNED_IN' && token) {
+            try {
+              const meRes = await fetchAuthMeApi();
+              if (meRes?.authenticated && meRes.user) {
+                setCurrentUser(meRes.user);
+                if (meRes.user.role === 'ADMIN') {
+                  setIsAdminAuthenticated(true);
+                }
+                const [stats, historyRes] = await Promise.all([
+                  fetchCreditsStats(),
+                  fetchTestHistory(),
+                ]);
+                setCreditStats(stats);
+                setTestHistory(historyRes.history || []);
+              }
+            } catch {
+              // handled by login flow
+            }
+          } else if (event === 'SIGNED_OUT') {
+            setCurrentUser(null);
+            setTestHistory([]);
+            setIsAdminAuthenticated(false);
+            setActiveView(VIEWS.DASHBOARD);
+          }
+        });
+        subscription = data?.subscription || null;
+      })
+      .catch(() => {});
+
     if (getStoredAdminToken()) {
       adminCheckSessionApi()
         .then(() => setIsAdminAuthenticated(true))
@@ -101,17 +159,27 @@ export default function App() {
           setIsAdminAuthenticated(false);
         });
     }
+
+    return () => {
+      subscription?.unsubscribe?.();
+    };
   }, [loadInitialData]);
 
-  const handleUserProfileSubmit = async (fullName) => {
-    const res = await createUserSessionApi(fullName);
-    setCurrentUser(res.user);
+  const handleAuthSuccess = async (user) => {
+    setCurrentUser(user);
+    if (user?.role === 'ADMIN') {
+      setIsAdminAuthenticated(true);
+    }
     setActiveTest(null);
     setLatestResult(null);
     setActiveView(VIEWS.DASHBOARD);
 
     try {
-      const historyRes = await fetchTestHistory();
+      const [stats, historyRes] = await Promise.all([
+        fetchCreditsStats(),
+        fetchTestHistory(),
+      ]);
+      setCreditStats(stats);
       setTestHistory(historyRes.history || []);
     } catch {
       setTestHistory([]);
@@ -120,12 +188,21 @@ export default function App() {
 
   const handleSwitchUser = async () => {
     try {
-      await logoutUserSessionApi();
+      await logoutAuthApi();
     } catch {
       // ignore network errors on logout
     }
+    try {
+      const supabase = await getSupabaseClient();
+      await supabase.auth.signOut();
+    } catch {
+      // ignore signout errors
+    }
+    setAuthAccessToken('');
+    setStoredAdminToken('');
     soundManager.stopAll();
     setCurrentUser(null);
+    setIsAdminAuthenticated(false);
     setTestHistory([]);
     setActiveTest(null);
     setLatestResult(null);
@@ -385,6 +462,11 @@ export default function App() {
   };
 
   const handleOpenAdminEntry = async () => {
+    if (currentUser?.role === 'ADMIN') {
+      setIsAdminAuthenticated(true);
+      setActiveView(VIEWS.ADMIN);
+      return;
+    }
     if (isAdminAuthenticated) {
       try {
         await adminCheckSessionApi();
@@ -406,7 +488,11 @@ export default function App() {
   };
 
   const handleAdminLogout = async () => {
-    await adminLogoutApi();
+    await adminLogoutApi().catch(() => {});
+    if (currentUser?.role === 'ADMIN') {
+      await handleSwitchUser();
+      return;
+    }
     setIsAdminAuthenticated(false);
     setActiveView(VIEWS.DASHBOARD);
   };
@@ -428,6 +514,24 @@ export default function App() {
     !activeTest.isReviewMode;
   const hasQuestions = (creditStats?.totalQuestions ?? 0) > 0;
 
+  const currentActivityLabel = isAdminView
+    ? 'Admin Dashboard'
+    : activeView === VIEWS.TEST_RUNNER && !activeTest?.isReviewMode
+      ? 'Practicing MCQ test'
+      : activeView === VIEWS.CREATE_BANK
+        ? 'Creating question bank'
+        : activeView === VIEWS.MY_BANKS
+          ? 'Managing personal banks'
+          : activeView === VIEWS.RESULTS
+            ? 'Reviewing test results'
+            : activeView === VIEWS.HISTORY
+              ? 'Viewing test history'
+              : activeView === VIEWS.BANK
+                ? 'Browsing question banks'
+                : 'Browsing dashboard';
+
+  usePresenceHeartbeat(currentUser, currentActivityLabel);
+
   return (
     <div className="flex min-h-dvh flex-col bg-slate-50 text-slate-900">
       <Navbar
@@ -436,6 +540,9 @@ export default function App() {
         isTestActive={Boolean(isExamInProgress)}
         isUserGate={isUserGate}
         isAdminMode={isAdminView}
+        currentUser={currentUser}
+        onSignOut={handleSwitchUser}
+        onOpenAdmin={handleOpenAdminEntry}
         onExitAdminToUser={() => setActiveView(VIEWS.DASHBOARD)}
         onAdminLogout={handleAdminLogout}
       />
@@ -457,6 +564,7 @@ export default function App() {
           <>
             {isAdminView && (
               <AdminDashboardPage
+                currentUser={currentUser}
                 creditStats={creditStats}
                 onRefreshStats={() => loadInitialData({ silent: true })}
                 onAdminAuthExpired={handleAdminAuthExpired}
@@ -465,7 +573,7 @@ export default function App() {
             )}
 
             {isUserGate && (
-              <UserProfileGate onSubmitName={handleUserProfileSubmit} />
+              <AuthPage onAuthSuccess={handleAuthSuccess} />
             )}
 
             {!isAdminView && !isUserGate && activeView === VIEWS.DASHBOARD && (
@@ -486,8 +594,35 @@ export default function App() {
                   setBankCollectionFilter(collectionName);
                   setActiveView(VIEWS.BANK);
                 }}
+                onCreateBank={() => setActiveView(VIEWS.CREATE_BANK)}
+                onOpenMyBanks={() => setActiveView(VIEWS.MY_BANKS)}
                 onViewHistory={() => setActiveView(VIEWS.HISTORY)}
                 onViewAttemptDetail={handleViewPastAttempt}
+              />
+            )}
+
+            {!isAdminView && !isUserGate && activeView === VIEWS.MY_BANKS && (
+              <MyBanksPage
+                currentUser={currentUser}
+                onCreateNewBank={() => setActiveView(VIEWS.CREATE_BANK)}
+                onStartBankTest={(collectionName) => {
+                  setStartError('');
+                  setTestConfigPreset({ mode: 'individual', collectionName });
+                  setActiveView(VIEWS.TEST_CONFIG);
+                }}
+                onBanksChanged={() => loadInitialData({ silent: true })}
+                onAuthExpired={handleUserSessionExpired}
+              />
+            )}
+
+            {!isAdminView && !isUserGate && activeView === VIEWS.CREATE_BANK && (
+              <CreateQuestionBankPage
+                ownedBanks={(creditStats?.credits || []).filter((c) => c.isOwner)}
+                isAdminMode={false}
+                onCreatedSuccess={async () => {
+                  await loadInitialData({ silent: true });
+                }}
+                onAuthExpired={handleUserSessionExpired}
               />
             )}
 

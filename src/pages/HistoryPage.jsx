@@ -22,7 +22,7 @@ export default function HistoryPage({
           <h1 className="text-xl font-bold text-slate-900 sm:text-2xl">Test History</h1>
           <p className="mt-1 text-sm text-slate-600">
             {currentUser
-              ? `Showing saved test attempts for ${currentUser.fullName}.`
+              ? `Showing saved test attempts for ${currentUser.username || currentUser.fullName}.`
               : 'Your saved test attempts.'}
           </p>
         </div>

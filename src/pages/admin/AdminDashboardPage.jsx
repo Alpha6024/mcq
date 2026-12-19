@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useState, useEffect, useCallback } from 'react';
 import {
   Layers,
   PlusCircle,
@@ -10,24 +10,34 @@ import {
   Plus,
   Sparkles,
   History,
+  Users,
+  Search,
+  Globe,
+  Lock,
 } from 'lucide-react';
 import { formatDateTime } from '../../utils/formatters.js';
-import { adminDeleteCreditApi } from '../../api/client.js';
+import {
+  adminDeleteCreditApi,
+  adminFetchAllBanksApi,
+} from '../../api/client.js';
 import ConfirmDialog from '../../components/ConfirmDialog.jsx';
-import AdminImportPage from './AdminImportPage.jsx';
+import CreateQuestionBankPage from '../CreateQuestionBankPage.jsx';
 import AdminQuestionBankPage from './AdminQuestionBankPage.jsx';
 import AdminPromptGeneratorPage from './AdminPromptGeneratorPage.jsx';
 import AdminHistoryPage from './AdminHistoryPage.jsx';
+import AdminUsersPage from './AdminUsersPage.jsx';
 
 const ADMIN_TABS = [
-  { id: 'credits', label: 'Credit Management', icon: Layers },
-  { id: 'prompt', label: 'Generate PDF Import Prompt', icon: Sparkles },
-  { id: 'import', label: 'Add Credit / Import', icon: PlusCircle },
-  { id: 'bank', label: 'Question Bank', icon: Database },
+  { id: 'credits', label: 'All Question Banks', icon: Layers },
+  { id: 'users', label: 'Users & Live Activity', icon: Users },
+  { id: 'import', label: 'Create / Import', icon: PlusCircle },
+  { id: 'prompt', label: 'Import Prompt', icon: Sparkles },
+  { id: 'bank', label: 'Inspect Questions', icon: Database },
   { id: 'history', label: 'Test History', icon: History },
 ];
 
 export default function AdminDashboardPage({
+  currentUser = null,
   creditStats,
   onRefreshStats,
   onAdminAuthExpired,
@@ -40,9 +50,47 @@ export default function AdminDashboardPage({
   const [actionError, setActionError] = useState('');
   const [actionSuccess, setActionSuccess] = useState('');
 
-  const creditsList = creditStats?.credits || [];
-  const totalCredits = creditStats?.totalCredits ?? creditsList.length;
-  const totalQuestions = creditStats?.totalQuestions ?? 0;
+  // Platform-wide Question Bank filters (includes PRIVATE banks across all owners)
+  const [allBanks, setAllBanks] = useState([]);
+  const [bankSearch, setBankSearch] = useState('');
+  const [bankOwnerFilter, setBankOwnerFilter] = useState('');
+  const [bankVisibilityFilter, setBankVisibilityFilter] = useState('ALL');
+  const [isLoadingBanks, setIsLoadingBanks] = useState(false);
+
+  const loadAllPlatformBanks = useCallback(async () => {
+    setIsLoadingBanks(true);
+    try {
+      const res = await adminFetchAllBanksApi({
+        q: bankSearch.trim(),
+        owner: bankOwnerFilter.trim(),
+        visibility: bankVisibilityFilter,
+      });
+      setAllBanks(res.banks || []);
+    } catch (err) {
+      if (err?.status === 401 || err?.status === 403) {
+        onAdminAuthExpired?.();
+        return;
+      }
+      setActionError(err?.message || 'Failed to load platform question banks.');
+    } finally {
+      setIsLoadingBanks(false);
+    }
+  }, [bankSearch, bankOwnerFilter, bankVisibilityFilter, onAdminAuthExpired]);
+
+  useEffect(() => {
+    if (activeTab === 'credits') {
+      const timer = setTimeout(loadAllPlatformBanks, bankSearch || bankOwnerFilter ? 200 : 0);
+      return () => clearTimeout(timer);
+    }
+    return undefined;
+  }, [activeTab, loadAllPlatformBanks, bankSearch, bankOwnerFilter]);
+
+  const creditsList = allBanks.length > 0 ? allBanks : creditStats?.credits || [];
+  const totalCredits = allBanks.length || (creditStats?.totalCredits ?? creditsList.length);
+  const totalQuestions =
+    allBanks.length > 0
+      ? allBanks.reduce((sum, b) => sum + (b.questionCount ?? 0), 0)
+      : creditStats?.totalQuestions ?? 0;
   const latestImportAt = creditStats?.latestImportAt;
 
   const handleConfirmDeleteCredit = async () => {
@@ -61,6 +109,7 @@ export default function AdminDashboardPage({
         setSelectedBankCollection('');
       }
       await onRefreshStats();
+      await loadAllPlatformBanks();
     } catch (err) {
       if (err?.status === 401) {
         onAdminAuthExpired();
@@ -153,13 +202,15 @@ export default function AdminDashboardPage({
             </div>
           )}
 
-          {/* Credit Management List */}
+          {/* All Platform Question Banks List (Public + Private, Search & Filter) */}
           <section className="rounded-2xl border border-slate-200 bg-white p-4 shadow-xs sm:p-6">
             <div className="mb-4 flex flex-wrap items-center justify-between gap-2">
               <div>
-                <h2 className="text-lg font-bold text-slate-900">Credit Management</h2>
+                <h2 className="text-lg font-bold text-slate-900">
+                  Platform Question Bank Management
+                </h2>
                 <p className="text-xs text-slate-500 sm:text-sm">
-                  Each question bank has its own MongoDB collection inside the <code>mcq</code> database.
+                  View and manage all public and private question banks created by any user.
                 </p>
               </div>
               <button
@@ -168,17 +219,51 @@ export default function AdminDashboardPage({
                 className="inline-flex min-h-[44px] items-center gap-1.5 rounded-xl bg-indigo-600 px-4 text-sm font-semibold text-white hover:bg-indigo-700"
               >
                 <Plus className="h-4 w-4" />
-                <span>Add Credit / Import</span>
+                <span>Create / Import Bank</span>
               </button>
             </div>
 
-            {creditsList.length === 0 ? (
+            {/* Search & Filters */}
+            <div className="mb-4 grid grid-cols-1 gap-2.5 sm:grid-cols-3">
+              <div className="relative">
+                <Search className="pointer-events-none absolute top-1/2 left-3 h-4 w-4 -translate-y-1/2 text-slate-400" />
+                <input
+                  type="search"
+                  value={bankSearch}
+                  onChange={(e) => setBankSearch(e.target.value)}
+                  placeholder="Search bank name or subject..."
+                  className="min-h-[42px] w-full rounded-xl border border-slate-300 pr-3 pl-9 text-sm focus:border-indigo-500 focus:outline-none"
+                />
+              </div>
+              <input
+                type="text"
+                value={bankOwnerFilter}
+                onChange={(e) => setBankOwnerFilter(e.target.value)}
+                placeholder="Filter by owner username..."
+                className="min-h-[42px] w-full rounded-xl border border-slate-300 px-3 text-sm focus:border-indigo-500 focus:outline-none"
+              />
+              <select
+                value={bankVisibilityFilter}
+                onChange={(e) => setBankVisibilityFilter(e.target.value)}
+                className="min-h-[42px] w-full rounded-xl border border-slate-300 bg-white px-3 text-sm font-medium focus:border-indigo-500 focus:outline-none"
+              >
+                <option value="ALL">All Visibilities (Public & Private)</option>
+                <option value="PUBLIC">Public Only</option>
+                <option value="PRIVATE">Private Only</option>
+              </select>
+            </div>
+
+            {isLoadingBanks ? (
               <div className="py-10 text-center text-sm text-slate-500">
-                No credits found. Click <strong>Add Credit / Import</strong> to create your first question bank.
+                Loading platform question banks...
+              </div>
+            ) : allBanks.length === 0 ? (
+              <div className="py-10 text-center text-sm text-slate-500">
+                No matching question banks found.
               </div>
             ) : (
               <div className="space-y-3">
-                {creditsList.map((credit) => (
+                {allBanks.map((credit) => (
                   <article
                     key={credit.collectionName}
                     className="flex flex-col gap-3 rounded-xl border border-slate-200 bg-slate-50/50 p-4 sm:flex-row sm:items-center sm:justify-between"
@@ -188,20 +273,32 @@ export default function AdminDashboardPage({
                         <h3 className="text-base font-bold text-slate-900">
                           {credit.displayName}
                         </h3>
+                        <span
+                          className={`inline-flex items-center gap-1 rounded-full px-2.5 py-0.5 text-xs font-semibold ${
+                            credit.visibility === 'PRIVATE'
+                              ? 'bg-amber-50 text-amber-800'
+                              : 'bg-emerald-50 text-emerald-800'
+                          }`}
+                        >
+                          {credit.visibility === 'PRIVATE' ? (
+                            <Lock className="h-3 w-3" />
+                          ) : (
+                            <Globe className="h-3 w-3" />
+                          )}
+                          {credit.visibility || 'PUBLIC'}
+                        </span>
                         <span className="rounded-full bg-indigo-50 px-2.5 py-0.5 text-xs font-semibold text-indigo-700">
                           {credit.category || 'General'}
                         </span>
-                        <span className="rounded-full bg-slate-200/80 px-2.5 py-0.5 font-mono text-xs text-slate-700">
-                          {credit.collectionName}
+                        <span className="rounded-full bg-slate-200/80 px-2.5 py-0.5 text-xs font-medium text-slate-700">
+                          Owner: @{credit.ownerUsername || 'Platform Admin'}
                         </span>
                       </div>
 
                       <p className="text-xs text-slate-600 sm:text-sm">
                         <strong>{credit.questionCount ?? credit.count ?? 0}</strong> questions •
-                        Created: {formatDateTime(credit.createdAt)}
-                        {credit.lastImportedAt
-                          ? ` • Last import: ${formatDateTime(credit.lastImportedAt)}`
-                          : ''}
+                        Created: {formatDateTime(credit.createdAt)} •{' '}
+                        <code className="text-xs text-slate-500">{credit.collectionName}</code>
                       </p>
                     </div>
 
@@ -215,7 +312,7 @@ export default function AdminDashboardPage({
                         className="inline-flex min-h-[44px] flex-1 items-center justify-center gap-1.5 rounded-xl border border-slate-300 bg-white px-3.5 text-xs font-semibold text-slate-700 hover:bg-slate-50 sm:flex-initial sm:text-sm"
                       >
                         <Database className="h-4 w-4" />
-                        <span>Manage Questions</span>
+                        <span>View Questions</span>
                       </button>
 
                       <button
@@ -236,16 +333,30 @@ export default function AdminDashboardPage({
         </>
       )}
 
+      {activeTab === 'users' && (
+        <AdminUsersPage
+          currentUserId={currentUser?.userId || ''}
+          onUsersChanged={async () => {
+            await onRefreshStats();
+            await loadAllPlatformBanks();
+          }}
+          onAdminAuthExpired={onAdminAuthExpired}
+        />
+      )}
+
       {activeTab === 'prompt' && <AdminPromptGeneratorPage />}
 
       {activeTab === 'import' && (
-        <AdminImportPage
-          creditsList={creditsList}
-          onImportSuccess={async (colName) => {
+        <CreateQuestionBankPage
+          ownedBanks={creditsList}
+          isAdminMode
+          onCreatedSuccess={async (bank) => {
             await onRefreshStats();
-            setSelectedBankCollection(colName);
+            if (bank?.collectionName) {
+              setSelectedBankCollection(bank.collectionName);
+            }
           }}
-          onAdminAuthExpired={onAdminAuthExpired}
+          onAuthExpired={onAdminAuthExpired}
         />
       )}
 
