@@ -14,6 +14,7 @@ import {
   Search,
   Globe,
   Lock,
+  Megaphone,
 } from 'lucide-react';
 import { formatDateTime } from '../../utils/formatters.js';
 import {
@@ -23,15 +24,15 @@ import {
 import ConfirmDialog from '../../components/ConfirmDialog.jsx';
 import CreateQuestionBankPage from '../CreateQuestionBankPage.jsx';
 import AdminQuestionBankPage from './AdminQuestionBankPage.jsx';
-import AdminPromptGeneratorPage from './AdminPromptGeneratorPage.jsx';
+import AdminAnnouncementsPage from './AdminAnnouncementsPage.jsx';
 import AdminHistoryPage from './AdminHistoryPage.jsx';
 import AdminUsersPage from './AdminUsersPage.jsx';
 
 const ADMIN_TABS = [
   { id: 'credits', label: 'All Question Banks', icon: Layers },
-  { id: 'users', label: 'Users & Live Activity', icon: Users },
-  { id: 'import', label: 'Create / Import', icon: PlusCircle },
-  { id: 'prompt', label: 'Import Prompt', icon: Sparkles },
+  { id: 'users', label: 'Users & Admin Access', icon: Users },
+  { id: 'announcements', label: 'Announcements', icon: Megaphone },
+  { id: 'import', label: 'Create Bank (AI)', icon: PlusCircle },
   { id: 'bank', label: 'Inspect Questions', icon: Database },
   { id: 'history', label: 'Test History', icon: History },
 ];
@@ -344,12 +345,16 @@ export default function AdminDashboardPage({
         />
       )}
 
-      {activeTab === 'prompt' && <AdminPromptGeneratorPage />}
+      {activeTab === 'announcements' && (
+        <AdminAnnouncementsPage
+          onAnnouncementsChanged={onRefreshStats}
+          onAdminAuthExpired={onAdminAuthExpired}
+        />
+      )}
 
       {activeTab === 'import' && (
         <CreateQuestionBankPage
           ownedBanks={creditsList}
-          isAdminMode
           onCreatedSuccess={async (bank) => {
             await onRefreshStats();
             if (bank?.collectionName) {

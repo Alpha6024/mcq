@@ -41,10 +41,8 @@ async function requestJson(path, options = {}, { useAdminAuth = false } = {}) {
 
   if (useAdminAuth) {
     const adminToken = getStoredAdminToken();
-    const userToken = getAuthAccessToken();
-    const bearer = adminToken || userToken;
-    if (bearer) {
-      headers.Authorization = `Bearer ${bearer}`;
+    if (adminToken) {
+      headers.Authorization = `Bearer ${adminToken}`;
     }
   } else {
     const userToken = getAuthAccessToken();
@@ -283,10 +281,9 @@ export function clearTestHistoryAttempts() {
 
 // --- Protected Admin APIs ---
 
-export async function adminLoginApi(password) {
-  const data = await requestJson('/admin/login', {
+export async function adminGoogleLoginApi() {
+  const data = await requestJson('/admin/google-login', {
     method: 'POST',
-    body: JSON.stringify({ password }),
   });
   if (data?.token) {
     setStoredAdminToken(data.token);
@@ -417,4 +414,70 @@ export function adminDeleteUserApi(userId) {
 
 export function adminFetchPresenceApi() {
   return requestJson('/admin/presence', {}, { useAdminAuth: true });
+}
+
+export function adminFetchGrantsApi() {
+  return requestJson('/admin/grants', {}, { useAdminAuth: true });
+}
+
+export function adminAddGrantApi({ email, validityType }) {
+  return requestJson(
+    '/admin/grants',
+    {
+      method: 'POST',
+      body: JSON.stringify({ email, validityType }),
+    },
+    { useAdminAuth: true }
+  );
+}
+
+export function adminDeleteGrantApi(id) {
+  return requestJson(
+    `/admin/grants/${encodeURIComponent(id)}`,
+    { method: 'DELETE' },
+    { useAdminAuth: true }
+  );
+}
+
+export function adminDeleteHistoryAttemptApi(id) {
+  return requestJson(
+    `/admin/test-history/${encodeURIComponent(id)}`,
+    { method: 'DELETE' },
+    { useAdminAuth: true }
+  );
+}
+
+export function adminClearAllHistoryApi() {
+  return requestJson('/admin/test-history', { method: 'DELETE' }, { useAdminAuth: true });
+}
+
+export function fetchAnnouncementsApi() {
+  return requestJson('/announcements');
+}
+
+export function adminFetchAnnouncementsApi() {
+  return requestJson('/admin/announcements', {}, { useAdminAuth: true });
+}
+
+export function adminAddAnnouncementApi(file, { title = '', linkUrl = '' } = {}) {
+  const formData = new FormData();
+  formData.append('image', file);
+  if (title) formData.append('title', title);
+  if (linkUrl) formData.append('linkUrl', linkUrl);
+  return requestJson(
+    '/admin/announcements',
+    {
+      method: 'POST',
+      body: formData,
+    },
+    { useAdminAuth: true }
+  );
+}
+
+export function adminDeleteAnnouncementApi(id) {
+  return requestJson(
+    `/admin/announcements/${encodeURIComponent(id)}`,
+    { method: 'DELETE' },
+    { useAdminAuth: true }
+  );
 }

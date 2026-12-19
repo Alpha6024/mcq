@@ -15,6 +15,8 @@ export const RESERVED_COLLECTIONS = new Set([
   'users',
   'user_sessions',
   'platform_users',
+  'admin_grants',
+  'announcements',
 ]);
 
 export function isValidCollectionName(name) {
@@ -123,6 +125,16 @@ export async function getUserSessionsCollection() {
 export async function getPlatformUsersCollection() {
   const db = await connectToDatabase();
   return db.collection('platform_users');
+}
+
+export async function getAdminGrantsCollection() {
+  const db = await connectToDatabase();
+  return db.collection('admin_grants');
+}
+
+export async function getAnnouncementsCollection() {
+  const db = await connectToDatabase();
+  return db.collection('announcements');
 }
 
 export async function closeDatabase() {

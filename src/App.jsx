@@ -3,6 +3,7 @@ import { VIEWS } from './constants/credits.js';
 import {
   fetchAuthMeApi,
   logoutAuthApi,
+  fetchAnnouncementsApi,
   fetchCreditsStats,
   fetchTestHistory,
   fetchTestHistoryDetail,
@@ -11,7 +12,7 @@ import {
   startTestApi,
   checkAnswerApi,
   submitTestApi,
-  adminLoginApi,
+  adminGoogleLoginApi,
   adminLogoutApi,
   adminCheckSessionApi,
   getStoredAdminToken,
@@ -37,6 +38,7 @@ import AdminDashboardPage from './pages/admin/AdminDashboardPage.jsx';
 
 export default function App() {
   const [currentUser, setCurrentUser] = useState(null);
+  const [announcements, setAnnouncements] = useState([]);
   const [creditStats, setCreditStats] = useState(null);
   const [testHistory, setTestHistory] = useState([]);
   const [isLoading, setIsLoading] = useState(true);
@@ -50,9 +52,10 @@ export default function App() {
     collectionName: null,
   });
 
-  // Admin state (verified against backend on every request)
+  // Admin state (verified against backend via Google OAuth)
   const [isAdminAuthenticated, setIsAdminAuthenticated] = useState(false);
   const [adminLoginOpen, setAdminLoginOpen] = useState(false);
+  const [adminLoginError, setAdminLoginError] = useState('');
 
   const [isStartingTest, setIsStartingTest] = useState(false);
   const [startError, setStartError] = useState('');
@@ -87,16 +90,35 @@ export default function App() {
         setAuthAccessToken('');
       }
 
-      const stats = await fetchCreditsStats();
+      const [stats, annRes] = await Promise.all([
+        fetchCreditsStats(),
+        fetchAnnouncementsApi().catch(() => ({ announcements: [] })),
+      ]);
       setCreditStats(stats);
+      setAnnouncements(annRes?.announcements || []);
 
       if (activeUser) {
         setCurrentUser(activeUser);
-        if (activeUser.role === 'ADMIN') {
-          setIsAdminAuthenticated(true);
-        }
         const historyRes = await fetchTestHistory();
         setTestHistory(historyRes.history || []);
+
+        // Handle return from Google OAuth triggered specifically for Admin login
+        const params = new URLSearchParams(window.location.search);
+        if (params.get('adminAuth') === '1') {
+          window.history.replaceState({}, '', window.location.pathname);
+          try {
+            await adminGoogleLoginApi();
+            setIsAdminAuthenticated(true);
+            setAdminLoginOpen(false);
+            setAdminLoginError('');
+            setActiveView(VIEWS.ADMIN);
+          } catch (adminErr) {
+            setAdminLoginError(
+              adminErr?.message || 'This Google account is not authorized for Admin access.'
+            );
+            setAdminLoginOpen(true);
+          }
+        }
       } else {
         setCurrentUser(null);
         setTestHistory([]);
@@ -127,9 +149,6 @@ export default function App() {
               const meRes = await fetchAuthMeApi();
               if (meRes?.authenticated && meRes.user) {
                 setCurrentUser(meRes.user);
-                if (meRes.user.role === 'ADMIN') {
-                  setIsAdminAuthenticated(true);
-                }
                 const [stats, historyRes] = await Promise.all([
                   fetchCreditsStats(),
                   fetchTestHistory(),
@@ -167,9 +186,6 @@ export default function App() {
 
   const handleAuthSuccess = async (user) => {
     setCurrentUser(user);
-    if (user?.role === 'ADMIN') {
-      setIsAdminAuthenticated(true);
-    }
     setActiveTest(null);
     setLatestResult(null);
     setActiveView(VIEWS.DASHBOARD);
@@ -462,11 +478,7 @@ export default function App() {
   };
 
   const handleOpenAdminEntry = async () => {
-    if (currentUser?.role === 'ADMIN') {
-      setIsAdminAuthenticated(true);
-      setActiveView(VIEWS.ADMIN);
-      return;
-    }
+    setAdminLoginError('');
     if (isAdminAuthenticated) {
       try {
         await adminCheckSessionApi();
@@ -480,19 +492,28 @@ export default function App() {
     setAdminLoginOpen(true);
   };
 
-  const handleAdminLogin = async (password) => {
-    await adminLoginApi(password);
+  const handleVerifyCurrentGoogleAdmin = async () => {
+    await adminGoogleLoginApi();
     setIsAdminAuthenticated(true);
     setAdminLoginOpen(false);
+    setAdminLoginError('');
     setActiveView(VIEWS.ADMIN);
+  };
+
+  const handleStartGoogleAdminOAuth = async () => {
+    const supabase = await getSupabaseClient();
+    const { error } = await supabase.auth.signInWithOAuth({
+      provider: 'google',
+      options: {
+        redirectTo: `${window.location.origin}?adminAuth=1`,
+        queryParams: { prompt: 'select_account' },
+      },
+    });
+    if (error) throw error;
   };
 
   const handleAdminLogout = async () => {
     await adminLogoutApi().catch(() => {});
-    if (currentUser?.role === 'ADMIN') {
-      await handleSwitchUser();
-      return;
-    }
     setIsAdminAuthenticated(false);
     setActiveView(VIEWS.DASHBOARD);
   };
@@ -578,6 +599,7 @@ export default function App() {
 
             {!isAdminView && !isUserGate && activeView === VIEWS.DASHBOARD && (
               <Dashboard
+                announcements={announcements}
                 creditStats={creditStats}
                 testHistory={testHistory}
                 isRefreshing={isRefreshing}
@@ -724,8 +746,14 @@ export default function App() {
 
       <AdminLoginModal
         open={adminLoginOpen}
-        onLogin={handleAdminLogin}
-        onClose={() => setAdminLoginOpen(false)}
+        currentUser={currentUser}
+        initialError={adminLoginError}
+        onVerifyCurrentGoogle={handleVerifyCurrentGoogleAdmin}
+        onStartGoogleOAuth={handleStartGoogleAdminOAuth}
+        onClose={() => {
+          setAdminLoginOpen(false);
+          setAdminLoginError('');
+        }}
       />
     </div>
   );

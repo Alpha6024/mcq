@@ -3,6 +3,7 @@ import { EventEmitter } from 'node:events';
 import { ObjectId } from 'mongodb';
 import { createApp } from '../app.js';
 import { computeEffectiveActivityStatus } from '../utils/supabaseAuth.js';
+import { uploadImageToImgbb } from '../utils/imgbbClient.js';
 
 function createMockCol(initialDocs = []) {
   const docs = initialDocs.map((d) => ({ ...d }));
@@ -111,20 +112,29 @@ describe('Phase 8 & 9: Admin Platform Management & Live Active User Monitoring',
   let platformUsersCol;
   let creditsCol;
   let historyCol;
+  let adminGrantsCol;
+  let announcementsCol;
+  let sessionsCol;
   let collectionsMap;
 
   const usersByToken = {
     'tok-user': {
       id: 'u-bob',
       email: 'bob@example.com',
-      app_metadata: { provider: 'email' },
+      app_metadata: { provider: 'google' },
       user_metadata: { username: 'bob_user' },
+    },
+    'tok-non-google-admin': {
+      id: 'u-email-admin',
+      email: 'pranavborkar40@gmail.com',
+      app_metadata: { provider: 'email' }, // non-Google login must be rejected on Google admin login!
+      user_metadata: { username: 'pranav_email' },
     },
     'tok-admin': {
       id: 'u-admin',
-      email: 'admin@example.com',
-      app_metadata: { provider: 'email' },
-      user_metadata: { username: 'admin_root' },
+      email: 'pranavborkar40@gmail.com',
+      app_metadata: { provider: 'google' },
+      user_metadata: { username: 'pranavborkar40' },
     },
   };
 
@@ -187,8 +197,28 @@ describe('Phase 8 & 9: Admin Platform Management & Live Active User Monitoring',
     ]);
 
     historyCol = createMockCol([
-      { _id: new ObjectId(), userId: 'u-bob', userName: 'bob_user', percentage: 80 },
+      {
+        _id: new ObjectId(),
+        userId: 'u-bob',
+        userName: 'bob_user',
+        collectionName: 'credit_1',
+        modeLabel: 'Core Public',
+        percentage: 80,
+      },
     ]);
+    adminGrantsCol = createMockCol([]);
+    announcementsCol = createMockCol([
+      {
+        _id: new ObjectId(),
+        imageUrl: 'https://i.ibb.co/demo/banner1.png',
+        title: 'Exam Prep Launch',
+        linkUrl: 'https://example.com',
+        deleteUrl: 'https://ibb.co/secret-delete-token',
+        uploadedBy: 'pranavborkar40@gmail.com',
+        createdAt: '2026-12-10T00:00:00.000Z',
+      },
+    ]);
+    sessionsCol = createMockCol([]);
 
     const getCollection = async (name) => {
       const col = collectionsMap.get(name) || createMockCol([]);
@@ -203,7 +233,9 @@ describe('Phase 8 & 9: Admin Platform Management & Live Active User Monitoring',
       getCreditsCol: async () => creditsCol,
       getCollection,
       getHistoryCol: async () => historyCol,
-      getSessionsCol: async () => createMockCol([]),
+      getSessionsCol: async () => sessionsCol,
+      getAdminGrantsCol: async () => adminGrantsCol,
+      getAnnouncementsCol: async () => announcementsCol,
       getAuditCol: async () => createMockCol([]),
       getUsersCol: async () => createMockCol([]),
       getUserSessionsCol: async () => createMockCol([]),
@@ -211,27 +243,54 @@ describe('Phase 8 & 9: Admin Platform Management & Live Active User Monitoring',
       getAuthPublicConfig: () => ({
         supabaseUrl: 'https://demo.supabase.co',
         supabaseAnonKey: 'anon-key',
-        bootstrapAdminEmail: 'admin@example.com',
+        bootstrapAdminEmail: 'pranavborkar40@gmail.com',
       }),
       serveStatic: false,
     });
   });
 
-  it('blocks non-admin USER accounts from admin user, bank, and presence APIs', async () => {
+  async function loginAdminViaGoogle() {
+    const res = await callApp(app, 'POST', '/api/admin/google-login', null, {
+      authorization: 'Bearer tok-admin',
+    });
+    expect(res.status).toBe(200);
+    return res.data.token;
+  }
+
+  it('strictly requires Google authentication as default admin (pranavborkar40@gmail.com) or granted email', async () => {
     const endpoints = [
       ['GET', '/api/admin/users'],
       ['GET', '/api/admin/users/u-bob'],
       ['DELETE', '/api/admin/users/u-bob'],
       ['GET', '/api/admin/banks'],
       ['GET', '/api/admin/presence'],
+      ['GET', '/api/admin/grants'],
+      ['GET', '/api/admin/announcements'],
     ];
 
     for (const [method, url] of endpoints) {
-      const res = await callApp(app, method, url, null, {
+      const resUser = await callApp(app, method, url, null, {
         authorization: 'Bearer tok-user',
       });
-      expect(res.status).toBe(403);
+      expect(resUser.status).toBe(401);
+
+      const resAdminJwtOnly = await callApp(app, method, url, null, {
+        authorization: 'Bearer tok-admin',
+      });
+      expect(resAdminJwtOnly.status).toBe(401);
     }
+
+    // Non-Google login (even with default admin email) is rejected (403)
+    const nonGoogleAttempt = await callApp(app, 'POST', '/api/admin/google-login', null, {
+      authorization: 'Bearer tok-non-google-admin',
+    });
+    expect(nonGoogleAttempt.status).toBe(403);
+
+    // Unauthorized Google account is rejected (403)
+    const ungrantedGoogle = await callApp(app, 'POST', '/api/admin/google-login', null, {
+      authorization: 'Bearer tok-user',
+    });
+    expect(ungrantedGoogle.status).toBe(403);
   });
 
   it('computes inactivity timeouts accurately and updates presence via heartbeat', async () => {
@@ -266,9 +325,9 @@ describe('Phase 8 & 9: Admin Platform Management & Live Active User Monitoring',
     expect(hb.status).toBe(200);
     expect(hb.data.activityStatus).toBe('online');
 
-    // Admin fetches live presence (syncs admin online too)
+    const adminTok = await loginAdminViaGoogle();
     const presence = await callApp(app, 'GET', '/api/admin/presence', null, {
-      authorization: 'Bearer tok-admin',
+      authorization: `Bearer ${adminTok}`,
     });
     expect(presence.status).toBe(200);
     expect(presence.data.totalRegistered).toBe(3); // u-bob, u-stale, u-admin
@@ -278,37 +337,170 @@ describe('Phase 8 & 9: Admin Platform Management & Live Active User Monitoring',
     expect(bobOnline.currentActivity).toBe('Creating question bank');
   });
 
-  it('allows ADMIN to filter all public/private banks, inspect users, and delete a user safely without deleting test history', async () => {
+  it('allows Google ADMIN to filter all public/private banks, inspect users, grant/revoke temporary admin access, and delete users', async () => {
+    const adminTok = await loginAdminViaGoogle();
+
     // Admin lists all banks including Bob's PRIVATE bank
     const allBanks = await callApp(app, 'GET', '/api/admin/banks?visibility=PRIVATE', null, {
-      authorization: 'Bearer tok-admin',
+      authorization: `Bearer ${adminTok}`,
     });
     expect(allBanks.status).toBe(200);
     expect(allBanks.data.total).toBe(1);
     expect(allBanks.data.banks[0].ownerUsername).toBe('bob_user');
 
+    // Admin grants Bob temporary 5-hour admin access by email
+    const addGrant = await callApp(
+      app,
+      'POST',
+      '/api/admin/grants',
+      { email: 'bob@example.com', validityType: '5h' },
+      { authorization: `Bearer ${adminTok}` }
+    );
+    expect(addGrant.status).toBe(201);
+    const grantId = addGrant.data.grant.id;
+
+    // Bob logs into admin via Google OAuth using his granted email
+    const claimRes = await callApp(app, 'POST', '/api/admin/google-login', null, {
+      authorization: 'Bearer tok-user',
+    });
+    expect(claimRes.status).toBe(200);
+    const bobAdminTok = claimRes.data.token;
+
+    const bobAdminCheck = await callApp(app, 'GET', '/api/admin/session', null, {
+      authorization: `Bearer ${bobAdminTok}`,
+    });
+    expect(bobAdminCheck.status).toBe(200);
+
+    // Admin revokes Bob's grant -> Bob's admin session stops working immediately
+    const revokeRes = await callApp(app, 'DELETE', `/api/admin/grants/${grantId}`, null, {
+      authorization: `Bearer ${adminTok}`,
+    });
+    expect(revokeRes.status).toBe(200);
+
+    const bobAfterRevoke = await callApp(app, 'GET', '/api/admin/session', null, {
+      authorization: `Bearer ${bobAdminTok}`,
+    });
+    expect(bobAfterRevoke.status).toBe(401);
+
     // Admin inspects Bob's account
     const inspectBob = await callApp(app, 'GET', '/api/admin/users/u-bob', null, {
-      authorization: 'Bearer tok-admin',
+      authorization: `Bearer ${adminTok}`,
     });
     expect(inspectBob.status).toBe(200);
     expect(inspectBob.data.user.bankCount).toBe(1);
     expect(inspectBob.data.user.attemptCount).toBe(1);
 
-    // Admin cannot delete themselves
-    const selfDelete = await callApp(app, 'DELETE', '/api/admin/users/u-admin', null, {
-      authorization: 'Bearer tok-admin',
-    });
-    expect(selfDelete.status).toBe(400);
-
     // Admin deletes Bob -> Bob + Bob's bank removed, test_history preserved!
     const delBob = await callApp(app, 'DELETE', '/api/admin/users/u-bob', null, {
-      authorization: 'Bearer tok-admin',
+      authorization: `Bearer ${adminTok}`,
     });
     expect(delBob.status).toBe(200);
     expect(delBob.data.deleted).toBe(true);
     expect(delBob.data.deletedBanksCount).toBe(1);
     expect(collectionsMap.has('qb_bob_private')).toBe(false);
     expect(await historyCol.countDocuments({ userId: 'u-bob' })).toBe(1);
+  });
+
+  it('preserves user-cleared history for admins, adds trending attemptCount, and lets admin permanently delete history', async () => {
+    // Public credits include trending attemptCount from test_history
+    const creditsRes = await callApp(app, 'GET', '/api/credits');
+    expect(creditsRes.status).toBe(200);
+    const coreCredit = creditsRes.data.credits.find((c) => c.collectionName === 'credit_1');
+    expect(coreCredit.attemptCount).toBe(1);
+
+    // Bob sees 1 history item, then clicks Clear History
+    const beforeClear = await callApp(app, 'GET', '/api/test-history', null, {
+      authorization: 'Bearer tok-user',
+    });
+    expect(beforeClear.data.total).toBe(1);
+
+    const clearRes = await callApp(app, 'DELETE', '/api/test-history', null, {
+      authorization: 'Bearer tok-user',
+    });
+    expect(clearRes.status).toBe(200);
+
+    // Bob sees 0 items now
+    const afterClear = await callApp(app, 'GET', '/api/test-history', null, {
+      authorization: 'Bearer tok-user',
+    });
+    expect(afterClear.data.total).toBe(0);
+
+    // Admin STILL sees the cleared record with userCleared: true, and can permanently delete it
+    const adminTok = await loginAdminViaGoogle();
+    const adminHist = await callApp(app, 'GET', '/api/admin/test-history', null, {
+      authorization: `Bearer ${adminTok}`,
+    });
+    expect(adminHist.status).toBe(200);
+    expect(adminHist.data.total).toBe(1);
+    expect(adminHist.data.history[0].userCleared).toBe(true);
+
+    const delAdminHist = await callApp(
+      app,
+      'DELETE',
+      `/api/admin/test-history/${adminHist.data.history[0].id}`,
+      null,
+      { authorization: `Bearer ${adminTok}` }
+    );
+    expect(delAdminHist.status).toBe(200);
+    expect(await historyCol.countDocuments({})).toBe(0);
+  });
+
+  it('serves ImgBB announcement banners publicly without deleteUrl/secrets and restricts delete to admin', async () => {
+    // Unit test uploadImageToImgbb POST FormData payload
+    let sentKey = '';
+    const uploadRes = await uploadImageToImgbb(
+      Buffer.from('fake-png-bytes'),
+      { name: 'Test Banner' },
+      {
+        imgbbConfig: { apiKey: 'imgbb-secret-key' },
+        fetchImpl: async (url, opts) => {
+          expect(url).toBe('https://api.imgbb.com/1/upload');
+          expect(opts.method).toBe('POST');
+          sentKey = opts.body.get('key');
+          return {
+            ok: true,
+            status: 200,
+            async json() {
+              return {
+                success: true,
+                status: 200,
+                data: {
+                  id: 'abc123',
+                  title: 'Test_Banner',
+                  url: 'https://i.ibb.co/demo/test.png',
+                  display_url: 'https://i.ibb.co/demo/test.png',
+                  delete_url: 'https://ibb.co/delete/abc',
+                },
+              };
+            },
+          };
+        },
+      }
+    );
+    expect(sentKey).toBe('imgbb-secret-key');
+    expect(uploadRes.imageUrl).toBe('https://i.ibb.co/demo/test.png');
+
+    // Public GET /api/announcements exposes imageUrl but hides deleteUrl
+    const pubAnn = await callApp(app, 'GET', '/api/announcements');
+    expect(pubAnn.status).toBe(200);
+    expect(pubAnn.data.announcements).toHaveLength(1);
+    expect(pubAnn.data.announcements[0]).not.toHaveProperty('deleteUrl');
+
+    // Normal user cannot delete announcements
+    const annId = pubAnn.data.announcements[0].id;
+    const userDel = await callApp(app, 'DELETE', `/api/admin/announcements/${annId}`, null, {
+      authorization: 'Bearer tok-user',
+    });
+    expect(userDel.status).toBe(401);
+
+    // Admin can delete announcement
+    const adminTok = await loginAdminViaGoogle();
+    const adminDel = await callApp(app, 'DELETE', `/api/admin/announcements/${annId}`, null, {
+      authorization: `Bearer ${adminTok}`,
+    });
+    expect(adminDel.status).toBe(200);
+
+    const afterDel = await callApp(app, 'GET', '/api/announcements');
+    expect(afterDel.data.announcements).toHaveLength(0);
   });
 });

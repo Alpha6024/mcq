@@ -13,6 +13,8 @@ import {
   getUsersCollection,
   getUserSessionsCollection,
   getPlatformUsersCollection,
+  getAdminGrantsCollection,
+  getAnnouncementsCollection,
 } from './db/mongo.js';
 import { createApiRouter } from './routes/api.js';
 import { createAdminRouter } from './routes/admin.js';
@@ -43,8 +45,11 @@ export function createApp({
   getUsersCol = getUsersCollection,
   getUserSessionsCol = getUserSessionsCollection,
   getPlatformUsersCol = getPlatformUsersCollection,
+  getAdminGrantsCol = getAdminGrantsCollection,
+  getAnnouncementsCol = getAnnouncementsCollection,
   verifyAccessToken = defaultVerifySupabaseToken,
   extractPdfWithGrok,
+  uploadToImgbb,
   getAuthPublicConfig = () => {
     const cfg = getSupabaseConfig();
     return {
@@ -114,6 +119,10 @@ export function createApp({
       getSessionsCol,
       getAuditCol,
       getPlatformUsersCol,
+      getAdminGrantsCol,
+      getAnnouncementsCol,
+      verifyAccessToken,
+      ...(uploadToImgbb ? { uploadToImgbb } : {}),
       rateLimiter,
     })
   );
@@ -126,6 +135,7 @@ export function createApp({
       getCollection,
       getHistoryCol,
       getUserSessionsCol,
+      getAnnouncementsCol,
     })
   );
 

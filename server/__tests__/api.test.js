@@ -2,7 +2,7 @@ import { describe, it, expect, beforeEach } from 'vitest';
 import { EventEmitter } from 'node:events';
 import { ObjectId } from 'mongodb';
 import { createApp } from '../app.js';
-import { getDailyAdminPassword, createLoginRateLimiter } from '../utils/adminAuth.js';
+import { createLoginRateLimiter } from '../utils/adminAuth.js';
 
 function createMockCollection(initialDocs = []) {
   const docs = initialDocs.map((d) => ({ ...d }));
@@ -283,6 +283,28 @@ describe('Universal Dynamic Credits & Admin API', () => {
       getAuditCol: async () => auditCol,
       getUsersCol: async () => usersCol,
       getUserSessionsCol: async () => userSessionsCol,
+      getPlatformUsersCol: async () => createMockCollection([]),
+      getAdminGrantsCol: async () => createMockCollection([]),
+      getAnnouncementsCol: async () => createMockCollection([]),
+      verifyAccessToken: async (tok) => {
+        if (tok === 'tok-google-admin') {
+          return {
+            id: 'supa-default-admin',
+            email: 'pranavborkar40@gmail.com',
+            app_metadata: { provider: 'google' },
+            user_metadata: { full_name: 'Pranav Borkar' },
+          };
+        }
+        if (tok === 'tok-google-other') {
+          return {
+            id: 'supa-other',
+            email: 'random@gmail.com',
+            app_metadata: { provider: 'google' },
+            user_metadata: { full_name: 'Random User' },
+          };
+        }
+        return null;
+      },
       rateLimiter: createLoginRateLimiter({ maxAttempts: 3 }),
       serveStatic: false,
     });
@@ -361,10 +383,7 @@ describe('Universal Dynamic Credits & Admin API', () => {
     expect(subtestStart.data.questions).toHaveLength(1);
   });
 
-  it('generates daily DDYYYY password in Asia/Kolkata, enforces rate limiting, and protects all admin routes', async () => {
-    expect(getDailyAdminPassword(new Date('2026-12-09T10:00:00+05:30'))).toBe('092026');
-    expect(getDailyAdminPassword(new Date('2026-12-10T00:05:00+05:30'))).toBe('102026');
-
+  it('authenticates default Google admin (pranavborkar40@gmail.com), enforces rate limiting, and protects all admin routes', async () => {
     // Unauthenticated admin access must fail with 401
     const unauth = await requestApp(app, 'POST', '/api/admin/credits', {
       displayName: 'Java',
@@ -372,23 +391,26 @@ describe('Universal Dynamic Credits & Admin API', () => {
     });
     expect(unauth.status).toBe(401);
 
-    // Trigger rate limit lockout after 3 wrong attempts
+    // Unauthorized Google account triggers rate limit lockout after 3 denied attempts
     for (let i = 0; i < 3; i += 1) {
-      const bad = await requestApp(app, 'POST', '/api/admin/login', { password: 'wrong' });
-      expect(bad.status).toBe(i === 2 ? 429 : 401);
+      const bad = await requestApp(app, 'POST', '/api/admin/google-login', null, {
+        authorization: 'Bearer tok-google-other',
+      });
+      expect(bad.status).toBe(i === 2 ? 429 : 403);
     }
 
-    const lockedOut = await requestApp(app, 'POST', '/api/admin/login', {
-      password: getDailyAdminPassword(),
+    const lockedOut = await requestApp(app, 'POST', '/api/admin/google-login', null, {
+      authorization: 'Bearer tok-google-admin',
     });
     expect(lockedOut.status).toBe(429);
   });
 
   it('allows authenticated admin to create credit, import questions, delete one question, and delete a credit without harming history', async () => {
-    const loginRes = await requestApp(app, 'POST', '/api/admin/login', {
-      password: getDailyAdminPassword(),
+    const loginRes = await requestApp(app, 'POST', '/api/admin/google-login', null, {
+      authorization: 'Bearer tok-google-admin',
     });
     expect(loginRes.status).toBe(200);
+    expect(loginRes.data.isDefaultAdmin).toBe(true);
     const authHeaders = { Authorization: `Bearer ${loginRes.data.token}` };
 
     // Create new credit
@@ -607,8 +629,8 @@ describe('Universal Dynamic Credits & Admin API', () => {
     expect(bobPeekAlice.status).toBe(404);
 
     // Admin sees ALL users (Alice + Legacy / Unknown User) and can filter by userName & credit
-    const adminLogin = await requestApp(app, 'POST', '/api/admin/login', {
-      password: getDailyAdminPassword(),
+    const adminLogin = await requestApp(app, 'POST', '/api/admin/google-login', null, {
+      authorization: 'Bearer tok-google-admin',
     });
     const adminAuth = { Authorization: `Bearer ${adminLogin.data.token}` };
 

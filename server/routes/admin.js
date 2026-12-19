@@ -1,5 +1,6 @@
 import crypto from 'node:crypto';
 import express from 'express';
+import multer from 'multer';
 import { ObjectId } from 'mongodb';
 import { isValidCollectionName, RESERVED_COLLECTIONS } from '../db/mongo.js';
 import {
@@ -8,9 +9,11 @@ import {
   createRequireAdminMiddleware,
   createAdminSession,
   invalidateAdminSession,
+  invalidateAdminSessionsByEmail,
   extractTokenFromRequest,
   getClientIp,
-  verifyAdminPassword,
+  isDefaultAdminEmail,
+  isGoogleAuthenticatedSupabaseUser,
   logAdminAction,
 } from '../utils/adminAuth.js';
 import { validateImportQuestionsBatch } from '../utils/importValidator.js';
@@ -18,10 +21,35 @@ import { mapQuestionForManagement } from '../utils/questionMapper.js';
 import { normalizeVisibility } from '../utils/bankAccess.js';
 import {
   computeEffectiveActivityStatus,
+  defaultVerifySupabaseToken,
   deleteSupabaseAuthUser,
   toPublicPlatformUser,
+  validateEmail,
 } from '../utils/supabaseAuth.js';
+import { uploadImageToImgbb } from '../utils/imgbbClient.js';
+import { getAllowedDefaultAdminEmails } from '../config/env.js';
 import { mapHistorySummary } from './api.js';
+
+const uploadAnnouncementImage = multer({
+  storage: multer.memoryStorage(),
+  limits: { fileSize: 10 * 1024 * 1024, files: 1 },
+  fileFilter: (_req, file, cb) => {
+    const mime = String(file?.mimetype || '').toLowerCase();
+    if (/^image\/(png|jpe?g|webp|gif)$/.test(mime)) {
+      cb(null, true);
+    } else {
+      const err = new Error('Only PNG, JPG, WEBP, or GIF image files are allowed.');
+      err.statusCode = 400;
+      cb(err);
+    }
+  },
+});
+
+const GRANT_VALIDITY_MS = {
+  '5h': 5 * 60 * 60 * 1000,
+  '7d': 7 * 24 * 60 * 60 * 1000,
+  permanent: null,
+};
 
 function setSessionCookie(res, token, expiresAt) {
   const maxAgeSec = Math.max(
@@ -53,84 +81,165 @@ export function createAdminRouter({
   getSessionsCol,
   getAuditCol,
   getPlatformUsersCol,
+  getAdminGrantsCol,
+  getAnnouncementsCol,
+  verifyAccessToken = defaultVerifySupabaseToken,
+  uploadToImgbb = uploadImageToImgbb,
+  getAllowedAdmins = getAllowedDefaultAdminEmails,
   deleteAuthUser = deleteSupabaseAuthUser,
   rateLimiter = createLoginRateLimiter(),
 }) {
   const router = express.Router();
-  const legacyRequireAdmin = createRequireAdminMiddleware(getSessionsCol);
-  const requireAdmin = async (req, res, next) => {
-    if (req.authUser?.role === 'ADMIN') {
-      req.adminSession = {
-        userId: req.authUser.userId,
-        username: req.authUser.username,
-        expiresAt: null,
-      };
-      return next();
-    }
+  const baseRequireAdmin = createRequireAdminMiddleware(getSessionsCol);
 
-    // Intercept 401 when authenticated as a normal USER without admin cookie
-    const fakeRes = {
-      status(code) {
-        this._status = code;
-        return this;
-      },
-      json(body) {
-        if (this._status === 401 && req.authUser) {
-          return res.status(403).json({
-            error: 'Forbidden: Administrator permissions required.',
+  // Strict admin session guard: requires verified Google Admin session or active email grant
+  const requireAdmin = async (req, res, next) =>
+    baseRequireAdmin(req, res, async (err) => {
+      if (err) return next(err);
+      try {
+        if (req.adminSession?.grantedEmailLower && getAdminGrantsCol) {
+          const grantsCol = await getAdminGrantsCol();
+          const grant = await grantsCol.findOne({
+            emailLower: req.adminSession.grantedEmailLower,
           });
+          const expired =
+            !grant ||
+            (grant.expiresAt && new Date(grant.expiresAt).getTime() <= Date.now());
+          if (expired) {
+            const sessionsCol = await getSessionsCol();
+            await invalidateAdminSessionsByEmail(
+              sessionsCol,
+              req.adminSession.grantedEmailLower
+            );
+            clearSessionCookie(res);
+            return res.status(401).json({
+              error: 'Your temporary admin access grant has expired or been revoked.',
+            });
+          }
         }
-        return res.status(this._status || 401).json(body);
-      },
-    };
-    return legacyRequireAdmin(req, fakeRes, next);
-  };
+        return next();
+      } catch (checkErr) {
+        return next(checkErr);
+      }
+    });
 
-  // POST /api/admin/login
-  router.post('/login', async (req, res, next) => {
+  // POST /api/admin/google-login - Authenticate Admin via Google OAuth JWT (pranavborkar40@gmail.com or active grant)
+  router.post('/google-login', async (req, res, next) => {
     try {
       const ip = getClientIp(req);
       const rateStatus = rateLimiter.check(ip);
       if (!rateStatus.allowed) {
         await logAdminAction(getAuditCol, 'login_locked', { ip });
         return res.status(429).json({
-          error: `Too many failed login attempts. Try again in ${rateStatus.retryAfterSeconds} seconds.`,
+          error: `Too many failed admin login attempts. Try again in ${rateStatus.retryAfterSeconds} seconds.`,
           retryAfterSeconds: rateStatus.retryAfterSeconds,
         });
       }
 
-      const password = String(req.body?.password || '');
-      if (!verifyAdminPassword(password)) {
-        const failure = rateLimiter.recordFailure(ip);
-        await logAdminAction(getAuditCol, 'login_failed', { ip, locked: failure.locked });
+      const authHeader = String(req.headers?.authorization || '');
+      const bearerMatch = authHeader.match(/^Bearer\s+(.+)$/i);
+      const jwt = bearerMatch ? bearerMatch[1].trim() : '';
 
+      if (!jwt) {
+        return res.status(401).json({
+          error: 'Please sign in with Google to verify administrator access.',
+        });
+      }
+
+      const supabaseUser = await verifyAccessToken(jwt);
+      if (!supabaseUser) {
+        const failure = rateLimiter.recordFailure(ip);
+        return res.status(401).json({
+          error: failure.locked
+            ? `Too many failed attempts. Locked for ${failure.retryAfterSeconds} seconds.`
+            : 'Invalid or expired Google session.',
+        });
+      }
+
+      if (!isGoogleAuthenticatedSupabaseUser(supabaseUser)) {
+        const failure = rateLimiter.recordFailure(ip);
+        await logAdminAction(getAuditCol, 'admin_non_google_rejected', {
+          ip,
+          email: supabaseUser.email,
+        });
+        return res.status(403).json({
+          error: failure.locked
+            ? `Locked for ${failure.retryAfterSeconds} seconds.`
+            : 'Administrator login requires Google authentication.',
+        });
+      }
+
+      const email = String(supabaseUser.email || '').trim();
+      const emailLower = email.toLowerCase();
+      const isPrimaryDefault = isDefaultAdminEmail(emailLower, getAllowedAdmins());
+
+      let activeGrant = null;
+      if (!isPrimaryDefault && getAdminGrantsCol) {
+        const grantsCol = await getAdminGrantsCol();
+        const grant = await grantsCol.findOne({ emailLower });
+        if (grant) {
+          const expMs = grant.expiresAt ? new Date(grant.expiresAt).getTime() : null;
+          if (!expMs || expMs > Date.now()) {
+            activeGrant = grant;
+          }
+        }
+      }
+
+      if (!isPrimaryDefault && !activeGrant) {
+        const failure = rateLimiter.recordFailure(ip);
+        await logAdminAction(getAuditCol, 'admin_login_denied', {
+          ip,
+          email: emailLower,
+          locked: failure.locked,
+        });
         if (failure.locked) {
           return res.status(429).json({
-            error: `Too many failed login attempts. Locked for ${failure.retryAfterSeconds} seconds.`,
+            error: `Unauthorized account. Locked for ${failure.retryAfterSeconds} seconds.`,
             retryAfterSeconds: failure.retryAfterSeconds,
           });
         }
-
-        return res.status(401).json({
-          error: `Invalid admin password. ${failure.remaining} attempt(s) remaining before temporary lockout.`,
-          remainingAttempts: failure.remaining,
+        return res.status(403).json({
+          error: `Access denied: "${email}" is not authorized for Admin Dashboard.`,
         });
       }
 
       rateLimiter.reset(ip);
+
+      const maxSessionMs = 2 * 60 * 60 * 1000;
+      const grantExpiresMs = activeGrant?.expiresAt
+        ? new Date(activeGrant.expiresAt).getTime()
+        : null;
+      const ttlMs = grantExpiresMs
+        ? Math.min(maxSessionMs, Math.max(60_000, grantExpiresMs - Date.now()))
+        : maxSessionMs;
+
       const sessionsCol = await getSessionsCol();
       const session = await createAdminSession(sessionsCol, {
         ip,
         userAgent: req.headers?.['user-agent'] || '',
+        ttlMs,
+        ...(activeGrant
+          ? {
+              grantedEmailLower: emailLower,
+              grantId: String(activeGrant._id || ''),
+            }
+          : {}),
       });
 
       setSessionCookie(res, session.token, session.expiresAt);
-      await logAdminAction(getAuditCol, 'login_success', { ip });
+      await logAdminAction(getAuditCol, 'google_admin_login_success', {
+        ip,
+        email: emailLower,
+        isPrimaryDefault,
+        validityType: activeGrant?.validityType || 'default_admin',
+      });
 
       return res.json({
         authenticated: true,
         token: session.token,
         expiresAt: session.expiresAt,
+        email,
+        isDefaultAdmin: isPrimaryDefault,
       });
     } catch (err) {
       return next(err);
@@ -554,6 +663,181 @@ export function createAdminRouter({
     }
   });
 
+  // DELETE /api/admin/test-history/:id - Permanently remove one history record (Admin only)
+  router.delete('/test-history/:id', requireAdmin, async (req, res, next) => {
+    try {
+      const rawId = String(req.params.id || '');
+      if (!ObjectId.isValid(rawId)) {
+        return res.status(400).json({ error: 'Invalid test history ID.' });
+      }
+      const historyCol = await getHistoryCol();
+      const del = await historyCol.deleteOne({ _id: new ObjectId(rawId) });
+      if ((del?.deletedCount || 0) === 0) {
+        return res.status(404).json({ error: 'Test attempt not found.' });
+      }
+      await logAdminAction(getAuditCol, 'history_deleted', { id: rawId });
+      return res.json({ deleted: true, id: rawId });
+    } catch (err) {
+      return next(err);
+    }
+  });
+
+  // DELETE /api/admin/test-history - Permanently clear all history records (Admin only)
+  router.delete('/test-history', requireAdmin, async (_req, res, next) => {
+    try {
+      const historyCol = await getHistoryCol();
+      const del = await historyCol.deleteMany({});
+      await logAdminAction(getAuditCol, 'history_cleared_all', {
+        deletedCount: del?.deletedCount || 0,
+      });
+      return res.json({ deletedCount: del?.deletedCount || 0 });
+    } catch (err) {
+      return next(err);
+    }
+  });
+
+  // GET /api/admin/grants - List delegated admin access emails & validity
+  router.get('/grants', requireAdmin, async (_req, res, next) => {
+    try {
+      if (!getAdminGrantsCol) {
+        return res.json({ grants: [] });
+      }
+      const grantsCol = await getAdminGrantsCol();
+      const docs = await grantsCol.find({}).sort({ createdAt: -1 }).toArray();
+      const nowMs = Date.now();
+
+      const grants = docs.map((g) => {
+        const expMs = g.expiresAt ? new Date(g.expiresAt).getTime() : null;
+        const isExpired = Boolean(expMs && expMs <= nowMs);
+        return {
+          id: String(g._id),
+          email: g.email,
+          validityType: g.validityType,
+          expiresAt: g.expiresAt || null,
+          isExpired,
+          grantedBy: g.grantedBy || 'Admin Password Session',
+          createdAt: g.createdAt,
+        };
+      });
+
+      return res.json({ grants });
+    } catch (err) {
+      return next(err);
+    }
+  });
+
+  // POST /api/admin/grants - Grant temporary (5h, 7d) or permanent admin access by email
+  router.post('/grants', requireAdmin, async (req, res, next) => {
+    try {
+      if (!getAdminGrantsCol) {
+        return res.status(503).json({ error: 'Admin grants store unavailable.' });
+      }
+      const email = String(req.body?.email || '').trim();
+      const emailLower = email.toLowerCase();
+      const validityType = String(req.body?.validityType || '5h').toLowerCase();
+
+      const emailErr = validateEmail(email);
+      if (emailErr) {
+        return res.status(400).json({ error: emailErr });
+      }
+      if (!(validityType in GRANT_VALIDITY_MS)) {
+        return res.status(400).json({
+          error: 'Validity must be "5h", "7d", or "permanent".',
+        });
+      }
+
+      const ttlMs = GRANT_VALIDITY_MS[validityType];
+      const now = Date.now();
+      const expiresAt = ttlMs ? new Date(now + ttlMs).toISOString() : null;
+      const nowIso = new Date(now).toISOString();
+
+      const grantsCol = await getAdminGrantsCol();
+      const existing = await grantsCol.findOne({ emailLower });
+      const grantedBy =
+        req.adminSession?.grantedEmailLower ||
+        req.authUser?.email ||
+        'Admin Password Session';
+
+      if (existing) {
+        await grantsCol.updateOne(
+          { _id: existing._id },
+          {
+            $set: {
+              email,
+              validityType,
+              expiresAt,
+              grantedBy,
+              updatedAt: nowIso,
+            },
+          }
+        );
+      } else {
+        await grantsCol.insertOne({
+          email,
+          emailLower,
+          validityType,
+          expiresAt,
+          grantedBy,
+          createdAt: nowIso,
+          updatedAt: nowIso,
+        });
+      }
+
+      await logAdminAction(getAuditCol, 'admin_grant_added', {
+        email: emailLower,
+        validityType,
+        expiresAt,
+      });
+
+      const saved = await grantsCol.findOne({ emailLower });
+      return res.status(201).json({
+        grant: {
+          id: String(saved._id),
+          email: saved.email,
+          validityType: saved.validityType,
+          expiresAt: saved.expiresAt || null,
+          isExpired: false,
+          grantedBy: saved.grantedBy,
+          createdAt: saved.createdAt,
+        },
+      });
+    } catch (err) {
+      return next(err);
+    }
+  });
+
+  // DELETE /api/admin/grants/:id - Delete/revoke delegated admin access immediately
+  router.delete('/grants/:id', requireAdmin, async (req, res, next) => {
+    try {
+      if (!getAdminGrantsCol) {
+        return res.status(503).json({ error: 'Admin grants store unavailable.' });
+      }
+      const rawId = String(req.params.id || '').trim();
+      const filter = ObjectId.isValid(rawId)
+        ? { _id: new ObjectId(rawId) }
+        : { _id: rawId };
+
+      const grantsCol = await getAdminGrantsCol();
+      const target = await grantsCol.findOne(filter);
+      if (!target) {
+        return res.status(404).json({ error: 'Admin access grant not found.' });
+      }
+
+      await grantsCol.deleteOne(filter);
+
+      const sessionsCol = await getSessionsCol();
+      await invalidateAdminSessionsByEmail(sessionsCol, target.emailLower || target.email);
+
+      await logAdminAction(getAuditCol, 'admin_grant_revoked', {
+        email: target.emailLower || target.email,
+      });
+
+      return res.json({ deleted: true, id: rawId });
+    } catch (err) {
+      return next(err);
+    }
+  });
+
   // GET /api/admin/banks - All question banks across all owners (PUBLIC + PRIVATE)
   router.get('/banks', requireAdmin, async (req, res, next) => {
     try {
@@ -847,6 +1131,131 @@ export function createAdminRouter({
         activeUsers,
         timestamp: new Date(nowMs).toISOString(),
       });
+    } catch (err) {
+      return next(err);
+    }
+  });
+
+  // --- Announcements (ImgBB cloud image banners, Admin add/delete only) ---
+
+  // GET /api/admin/announcements
+  router.get('/announcements', requireAdmin, async (_req, res, next) => {
+    try {
+      if (!getAnnouncementsCol) {
+        return res.json({ announcements: [] });
+      }
+      const announcementsCol = await getAnnouncementsCol();
+      const docs = await announcementsCol.find({}).sort({ createdAt: -1, _id: -1 }).toArray();
+      return res.json({
+        announcements: docs.map((d) => ({
+          id: String(d._id),
+          imageUrl: d.imageUrl,
+          thumbUrl: d.thumbUrl || d.imageUrl,
+          title: d.title || '',
+          linkUrl: d.linkUrl || '',
+          uploadedBy: d.uploadedBy || 'Admin',
+          createdAt: d.createdAt || null,
+        })),
+      });
+    } catch (err) {
+      return next(err);
+    }
+  });
+
+  // POST /api/admin/announcements - Upload image to ImgBB & publish banner
+  router.post(
+    '/announcements',
+    requireAdmin,
+    (req, res, next) => {
+      uploadAnnouncementImage.single('image')(req, res, (err) => {
+        if (err) {
+          if (err.code === 'LIMIT_FILE_SIZE') {
+            return res.status(413).json({ error: 'Announcement image exceeds 10 MB limit.' });
+          }
+          return res.status(err.statusCode || 400).json({ error: err.message || 'Invalid image.' });
+        }
+        return next();
+      });
+    },
+    async (req, res, next) => {
+      try {
+        if (!getAnnouncementsCol) {
+          return res.status(503).json({ error: 'Announcements collection unavailable.' });
+        }
+        if (!req.file?.buffer) {
+          return res.status(400).json({ error: 'Please select an announcement image to upload.' });
+        }
+
+        const title = String(req.body?.title || '').trim().slice(0, 120);
+        const rawLink = String(req.body?.linkUrl || '').trim().slice(0, 400);
+        const linkUrl = rawLink && /^https?:\/\//i.test(rawLink) ? rawLink : '';
+
+        const uploaded = await uploadToImgbb(req.file.buffer, {
+          name: title || req.file.originalname,
+          originalname: req.file.originalname,
+        });
+
+        const now = new Date().toISOString();
+        const doc = {
+          imgbbId: uploaded.imgbbId,
+          imageUrl: uploaded.imageUrl,
+          thumbUrl: uploaded.thumbUrl,
+          deleteUrl: uploaded.deleteUrl,
+          width: uploaded.width,
+          height: uploaded.height,
+          title,
+          linkUrl,
+          uploadedBy: req.adminSession?.grantedEmailLower || 'Admin',
+          createdAt: now,
+        };
+
+        const announcementsCol = await getAnnouncementsCol();
+        const insertRes = await announcementsCol.insertOne(doc);
+
+        await logAdminAction(getAuditCol, 'announcement_added', {
+          id: String(insertRes.insertedId),
+          title,
+        });
+
+        return res.status(201).json({
+          announcement: {
+            id: String(insertRes.insertedId),
+            imageUrl: doc.imageUrl,
+            thumbUrl: doc.thumbUrl,
+            title: doc.title,
+            linkUrl: doc.linkUrl,
+            uploadedBy: doc.uploadedBy,
+            createdAt: doc.createdAt,
+          },
+        });
+      } catch (err) {
+        if (err?.statusCode) {
+          return res.status(err.statusCode).json({ error: err.message });
+        }
+        return next(err);
+      }
+    }
+  );
+
+  // DELETE /api/admin/announcements/:id - Remove announcement banner
+  router.delete('/announcements/:id', requireAdmin, async (req, res, next) => {
+    try {
+      if (!getAnnouncementsCol) {
+        return res.status(503).json({ error: 'Announcements collection unavailable.' });
+      }
+      const rawId = String(req.params.id || '').trim();
+      const filter = ObjectId.isValid(rawId)
+        ? { _id: new ObjectId(rawId) }
+        : { _id: rawId };
+
+      const announcementsCol = await getAnnouncementsCol();
+      const del = await announcementsCol.deleteOne(filter);
+      if ((del?.deletedCount || 0) === 0) {
+        return res.status(404).json({ error: 'Announcement not found.' });
+      }
+
+      await logAdminAction(getAuditCol, 'announcement_deleted', { id: rawId });
+      return res.json({ deleted: true, id: rawId });
     } catch (err) {
       return next(err);
     }

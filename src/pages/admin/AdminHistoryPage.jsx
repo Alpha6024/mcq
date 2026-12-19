@@ -8,13 +8,17 @@ import {
   Calendar,
   Filter,
   ArrowLeft,
+  Trash2,
 } from 'lucide-react';
 import {
   adminFetchTestHistoryApi,
   adminFetchTestHistoryDetailApi,
+  adminDeleteHistoryAttemptApi,
+  adminClearAllHistoryApi,
 } from '../../api/client.js';
 import { formatDateTime } from '../../utils/formatters.js';
 import RichQuestionText from '../../components/RichQuestionText.jsx';
+import ConfirmDialog from '../../components/ConfirmDialog.jsx';
 
 export default function AdminHistoryPage({
   creditsList = [],
@@ -33,6 +37,8 @@ export default function AdminHistoryPage({
 
   const [selectedDetail, setSelectedDetail] = useState(null);
   const [loadingDetail, setLoadingDetail] = useState(false);
+  const [deleteAttemptTarget, setDeleteAttemptTarget] = useState(null);
+  const [confirmClearAllOpen, setConfirmClearAllOpen] = useState(false);
 
   const loadHistory = useCallback(async () => {
     setIsLoading(true);
@@ -77,6 +83,36 @@ export default function AdminHistoryPage({
       setError(err?.message || 'Failed to load attempt details.');
     } finally {
       setLoadingDetail(false);
+    }
+  };
+
+  const handleDeleteAttempt = async () => {
+    if (!deleteAttemptTarget) return;
+    const id = deleteAttemptTarget.id;
+    setDeleteAttemptTarget(null);
+    try {
+      await adminDeleteHistoryAttemptApi(id);
+      await loadHistory();
+    } catch (err) {
+      if (err?.status === 401) {
+        onAdminAuthExpired?.();
+        return;
+      }
+      setError(err?.message || 'Failed to delete history attempt.');
+    }
+  };
+
+  const handleClearAllHistory = async () => {
+    setConfirmClearAllOpen(false);
+    try {
+      await adminClearAllHistoryApi();
+      await loadHistory();
+    } catch (err) {
+      if (err?.status === 401) {
+        onAdminAuthExpired?.();
+        return;
+      }
+      setError(err?.message || 'Failed to clear history.');
     }
   };
 
@@ -161,9 +197,21 @@ export default function AdminHistoryPage({
             <Filter className="h-4 w-4 text-indigo-600" />
             <h2 className="text-lg font-bold text-slate-900">All Users Test History</h2>
           </div>
-          <span className="rounded-full bg-slate-100 px-3 py-1 text-xs font-semibold text-slate-700">
-            Showing {history.length} of {totalAll} attempts
-          </span>
+          <div className="flex flex-wrap items-center gap-2">
+            <span className="rounded-full bg-slate-100 px-3 py-1 text-xs font-semibold text-slate-700">
+              Showing {history.length} of {totalAll} attempts
+            </span>
+            {totalAll > 0 && (
+              <button
+                type="button"
+                onClick={() => setConfirmClearAllOpen(true)}
+                className="inline-flex min-h-[38px] items-center gap-1.5 rounded-xl border border-red-200 bg-white px-3 text-xs font-semibold text-red-600 hover:bg-red-50"
+              >
+                <Trash2 className="h-3.5 w-3.5" />
+                <span>Clear All History</span>
+              </button>
+            )}
+          </div>
         </div>
 
         <div className="mt-4 grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4">
@@ -286,6 +334,11 @@ export default function AdminHistoryPage({
                   >
                     {attempt.percentage}%
                   </span>
+                  {attempt.userCleared && (
+                    <span className="rounded-full bg-slate-100 px-2 py-0.5 text-[11px] font-medium text-slate-500">
+                      Cleared by user
+                    </span>
+                  )}
                 </div>
 
                 <p className="text-xs text-slate-500 sm:text-sm">
@@ -299,21 +352,52 @@ export default function AdminHistoryPage({
                 </p>
               </div>
 
-              {attempt.hasSnapshot && (
+              <div className="flex flex-wrap items-center gap-2">
+                {attempt.hasSnapshot && (
+                  <button
+                    type="button"
+                    disabled={loadingDetail}
+                    onClick={() => handleOpenDetail(attempt.id)}
+                    className="inline-flex min-h-[40px] items-center justify-center gap-1.5 rounded-xl border border-slate-300 bg-white px-3.5 text-xs font-semibold text-slate-700 hover:bg-slate-50 sm:text-sm"
+                  >
+                    <Eye className="h-4 w-4" />
+                    <span>Inspect</span>
+                  </button>
+                )}
                 <button
                   type="button"
-                  disabled={loadingDetail}
-                  onClick={() => handleOpenDetail(attempt.id)}
-                  className="inline-flex min-h-[44px] items-center justify-center gap-1.5 rounded-xl border border-slate-300 bg-white px-4 text-xs font-semibold text-slate-700 hover:bg-slate-50 sm:text-sm"
+                  onClick={() => setDeleteAttemptTarget(attempt)}
+                  className="inline-flex min-h-[40px] items-center justify-center gap-1.5 rounded-xl border border-red-200 bg-white px-3 text-xs font-semibold text-red-600 hover:bg-red-50"
+                  title="Permanently delete this test attempt"
                 >
-                  <Eye className="h-4 w-4" />
-                  <span>Inspect</span>
+                  <Trash2 className="h-4 w-4" />
+                  <span>Delete</span>
                 </button>
-              )}
+              </div>
             </article>
           ))}
         </div>
       )}
+
+      <ConfirmDialog
+        open={Boolean(deleteAttemptTarget)}
+        title="Permanently Delete Attempt?"
+        message={`Remove ${deleteAttemptTarget?.userName || 'this user'}'s attempt on "${deleteAttemptTarget?.modeLabel || ''}" from MongoDB permanently?`}
+        confirmLabel="Delete Permanently"
+        variant="danger"
+        onConfirm={handleDeleteAttempt}
+        onCancel={() => setDeleteAttemptTarget(null)}
+      />
+
+      <ConfirmDialog
+        open={confirmClearAllOpen}
+        title="Clear All Users' Test History?"
+        message="This will permanently delete ALL stored test history records across all users in MongoDB. This cannot be undone."
+        confirmLabel="Clear All Permanently"
+        variant="danger"
+        onConfirm={handleClearAllHistory}
+        onCancel={() => setConfirmClearAllOpen(false)}
+      />
     </div>
   );
 }

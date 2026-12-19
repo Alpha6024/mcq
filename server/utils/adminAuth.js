@@ -1,4 +1,5 @@
 import crypto from 'node:crypto';
+import { DEFAULT_ADMIN_EMAIL, getAllowedDefaultAdminEmails } from '../config/env.js';
 
 const DEFAULT_SESSION_TTL_MS = 2 * 60 * 60 * 1000; // 2 hours
 const MAX_FAILED_ATTEMPTS = 5;
@@ -6,48 +7,30 @@ const ATTEMPT_WINDOW_MS = 15 * 60 * 1000; // 15 minutes
 const LOCKOUT_DURATION_MS = 15 * 60 * 1000; // 15 minutes
 
 export const ADMIN_COOKIE_NAME = 'mcq_admin_session';
+export { DEFAULT_ADMIN_EMAIL };
 
 /**
- * Generate daily rotating password in DD + YYYY format using Asia/Kolkata timezone.
- * Example: 09 December 2026 -> "092026".
+ * Check whether an email matches the default Google Admin email (pranavborkar40@gmail.com).
  */
-export function getDailyAdminPassword(date = new Date()) {
-  const formatter = new Intl.DateTimeFormat('en-GB', {
-    timeZone: 'Asia/Kolkata',
-    day: '2-digit',
-    year: 'numeric',
-  });
-  const parts = formatter.formatToParts(date);
-  const day = parts.find((p) => p.type === 'day')?.value || '';
-  const year = parts.find((p) => p.type === 'year')?.value || '';
-  return `${day}${year}`;
+export function isDefaultAdminEmail(email, allowedSet = getAllowedDefaultAdminEmails()) {
+  const clean = String(email || '').trim().toLowerCase();
+  if (!clean) return false;
+  return allowedSet.has(clean);
 }
 
 /**
- * Modular secret resolver: uses strong ADMIN_SECRET env var if configured,
- * otherwise falls back to the daily rotating password.
+ * Verify that the Supabase user authenticated via Google OAuth.
  */
-export function getExpectedAdminSecret(date = new Date()) {
-  const envSecret = (process.env.ADMIN_SECRET || '').trim();
-  if (envSecret) {
-    return envSecret;
+export function isGoogleAuthenticatedSupabaseUser(supabaseUser) {
+  if (!supabaseUser?.email) return false;
+  const provider = String(supabaseUser.app_metadata?.provider || '').toLowerCase();
+  if (provider === 'google') return true;
+  if (Array.isArray(supabaseUser.identities)) {
+    return supabaseUser.identities.some(
+      (id) => String(id?.provider || '').toLowerCase() === 'google'
+    );
   }
-  return getDailyAdminPassword(date);
-}
-
-/**
- * Constant-time password comparison.
- */
-export function verifyAdminPassword(candidatePassword, date = new Date()) {
-  if (typeof candidatePassword !== 'string') return false;
-  const candidate = candidatePassword.trim();
-  const expected = getExpectedAdminSecret(date);
-  if (!candidate || !expected) return false;
-
-  const a = Buffer.from(candidate, 'utf8');
-  const b = Buffer.from(expected, 'utf8');
-  if (a.length !== b.length) return false;
-  return crypto.timingSafeEqual(a, b);
+  return false;
 }
 
 export function hashSessionToken(token) {
@@ -156,12 +139,21 @@ export function createLoginRateLimiter({
   };
 }
 
-export async function createAdminSession(sessionsCol, { ip = '', userAgent = '' } = {}) {
+export async function createAdminSession(
+  sessionsCol,
+  {
+    ip = '',
+    userAgent = '',
+    ttlMs = DEFAULT_SESSION_TTL_MS,
+    grantedEmailLower = '',
+    grantId = '',
+  } = {}
+) {
   const token = generateSessionToken();
   const tokenHash = hashSessionToken(token);
   const now = Date.now();
   const createdAt = new Date(now).toISOString();
-  const expiresAt = new Date(now + DEFAULT_SESSION_TTL_MS).toISOString();
+  const expiresAt = new Date(now + Math.max(60_000, ttlMs)).toISOString();
 
   await sessionsCol.insertOne({
     tokenHash,
@@ -169,6 +161,8 @@ export async function createAdminSession(sessionsCol, { ip = '', userAgent = '' 
     expiresAt,
     ip,
     userAgent: String(userAgent || '').slice(0, 200),
+    ...(grantedEmailLower ? { grantedEmailLower } : {}),
+    ...(grantId ? { grantId: String(grantId) } : {}),
   });
 
   return { token, createdAt, expiresAt };
@@ -193,6 +187,16 @@ export async function invalidateAdminSession(sessionsCol, token) {
   const tokenHash = hashSessionToken(token);
   const res = await sessionsCol.deleteOne({ tokenHash });
   return (res?.deletedCount || 0) > 0;
+}
+
+export async function invalidateAdminSessionsByEmail(sessionsCol, email) {
+  const emailLower = String(email || '').trim().toLowerCase();
+  if (!emailLower || !sessionsCol) return 0;
+  if (typeof sessionsCol.deleteMany === 'function') {
+    const res = await sessionsCol.deleteMany({ grantedEmailLower: emailLower });
+    return res?.deletedCount || 0;
+  }
+  return 0;
 }
 
 /**

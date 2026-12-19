@@ -112,7 +112,27 @@ export function getGrokConfig() {
   };
 }
 
+export const DEFAULT_ADMIN_EMAIL = 'pranavborkar40@gmail.com';
+
 export function getFrontendOrigin() {
   loadAtlasEnv();
   return (process.env.FRONTEND_ORIGIN || '').trim();
+}
+
+/**
+ * Load ImgBB cloud image API key (server-only).
+ */
+export function getImgbbConfig() {
+  loadAtlasEnv();
+  return {
+    apiKey: (process.env.IMGBB || process.env.IMGBB_API_KEY || '').trim(),
+  };
+}
+
+export function getAllowedDefaultAdminEmails() {
+  loadAtlasEnv();
+  const emails = new Set([DEFAULT_ADMIN_EMAIL]);
+  const extra = (process.env.BOOTSTRAP_ADMIN_EMAIL || '').trim().toLowerCase();
+  if (extra) emails.add(extra);
+  return emails;
 }

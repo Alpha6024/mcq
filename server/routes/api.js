@@ -22,7 +22,7 @@ function toMongoIds(ids) {
   return ids.map(toMongoId);
 }
 
-function mapCreditMeta(doc, liveCount = null, authUser = null) {
+function mapCreditMeta(doc, liveCount = null, authUser = null, attemptCount = 0) {
   return {
     bankId: doc.bankId || `bank_${doc.collectionName}`,
     collectionName: doc.collectionName,
@@ -35,6 +35,7 @@ function mapCreditMeta(doc, liveCount = null, authUser = null) {
     ownerUsername: doc.ownerUsername || 'Platform Admin',
     isOwner: Boolean(authUser && doc.ownerUserId === authUser.userId),
     questionCount: liveCount !== null ? liveCount : Number(doc.questionCount) || 0,
+    attemptCount: Number(attemptCount) || 0,
     legacyCreditId: doc.legacyCreditId ?? null,
     createdAt: doc.createdAt || null,
     updatedAt: doc.updatedAt || doc.createdAt || null,
@@ -74,6 +75,7 @@ export function mapHistorySummary(doc) {
     marks: doc.marks,
     maxMarks: doc.maxMarks,
     percentage: doc.percentage,
+    userCleared: Boolean(doc.userCleared),
     hasSnapshot: Boolean(doc.resultsSnapshot),
   };
 }
@@ -87,6 +89,7 @@ export function createApiRouter({
   getCollection,
   getHistoryCol,
   getUserSessionsCol,
+  getAnnouncementsCol,
 }) {
   const router = express.Router();
 
@@ -101,21 +104,54 @@ export function createApiRouter({
     return resolveAuthenticatedUser(req, getUserSessionsCol);
   }
 
+  async function getAttemptCountsByCollection() {
+    const counts = new Map();
+    try {
+      const historyCol = await getHistoryCol();
+      const historyDocs = await historyCol
+        .find({}, { projection: { collectionName: 1, collectionNames: 1, creditId: 1 } })
+        .toArray();
+
+      for (const h of historyDocs) {
+        const cols = new Set();
+        if (h.collectionName) cols.add(String(h.collectionName));
+        if (Array.isArray(h.collectionNames)) {
+          for (const c of h.collectionNames) {
+            if (c) cols.add(String(c));
+          }
+        }
+        if (h.creditId != null && cols.size === 0) {
+          cols.add(`credit_${Number(h.creditId)}`);
+        }
+        for (const colName of cols) {
+          counts.set(colName, (counts.get(colName) || 0) + 1);
+        }
+      }
+    } catch {
+      // ignore if history collection unavailable
+    }
+    return counts;
+  }
+
   async function listSortedCreditsWithCounts(authUser = null, { includeAll = false } = {}) {
     const creditsCol = await getCreditsCol();
-    const metaDocs = await creditsCol.find({}).toArray();
+    const [metaDocs, attemptCounts] = await Promise.all([
+      creditsCol.find({}).toArray(),
+      includeAll ? Promise.resolve(new Map()) : getAttemptCountsByCollection(),
+    ]);
     const visibleDocs = includeAll
       ? metaDocs
       : metaDocs.filter((meta) => canViewBank(meta, authUser));
 
     const enriched = await Promise.all(
       visibleDocs.map(async (meta) => {
+        const attempts = attemptCounts.get(meta.collectionName) || 0;
         if (!isValidCollectionName(meta.collectionName)) {
-          return mapCreditMeta(meta, 0, authUser);
+          return mapCreditMeta(meta, 0, authUser, attempts);
         }
         const col = await getCollection(meta.collectionName);
         const count = await col.countDocuments({});
-        return mapCreditMeta(meta, count, authUser);
+        return mapCreditMeta(meta, count, authUser, attempts);
       })
     );
 
@@ -138,6 +174,27 @@ export function createApiRouter({
     }
   });
 
+  // Public Announcements (ImgBB cloud banner images uploaded by Admin)
+  router.get('/announcements', async (_req, res, next) => {
+    try {
+      if (!getAnnouncementsCol) {
+        return res.json({ total: 0, announcements: [] });
+      }
+      const announcementsCol = await getAnnouncementsCol();
+      const docs = await announcementsCol.find({}).sort({ createdAt: -1, _id: -1 }).toArray();
+      const announcements = docs.map((d) => ({
+        id: String(d._id),
+        imageUrl: d.imageUrl,
+        title: d.title || '',
+        linkUrl: d.linkUrl || '',
+        createdAt: d.createdAt || null,
+      }));
+      return res.json({ total: announcements.length, announcements });
+    } catch (err) {
+      return next(err);
+    }
+  });
+
   // GET /api/credits
   router.get('/credits', async (req, res, next) => {
     try {
@@ -145,6 +202,27 @@ export function createApiRouter({
       res.json({ total: credits.length, credits });
     } catch (err) {
       next(err);
+    }
+  });
+
+  // Public Announcements (ImgBB cloud banner images uploaded by Admin)
+  router.get('/announcements', async (_req, res, next) => {
+    try {
+      if (!getAnnouncementsCol) {
+        return res.json({ total: 0, announcements: [] });
+      }
+      const announcementsCol = await getAnnouncementsCol();
+      const docs = await announcementsCol.find({}).sort({ createdAt: -1, _id: -1 }).toArray();
+      const announcements = docs.map((d) => ({
+        id: String(d._id),
+        imageUrl: d.imageUrl,
+        title: d.title || '',
+        linkUrl: d.linkUrl || '',
+        createdAt: d.createdAt || null,
+      }));
+      return res.json({ total: announcements.length, announcements });
+    } catch (err) {
+      return next(err);
     }
   });
 
@@ -177,6 +255,27 @@ export function createApiRouter({
       });
     } catch (err) {
       next(err);
+    }
+  });
+
+  // Public Announcements (ImgBB cloud banner images uploaded by Admin)
+  router.get('/announcements', async (_req, res, next) => {
+    try {
+      if (!getAnnouncementsCol) {
+        return res.json({ total: 0, announcements: [] });
+      }
+      const announcementsCol = await getAnnouncementsCol();
+      const docs = await announcementsCol.find({}).sort({ createdAt: -1, _id: -1 }).toArray();
+      const announcements = docs.map((d) => ({
+        id: String(d._id),
+        imageUrl: d.imageUrl,
+        title: d.title || '',
+        linkUrl: d.linkUrl || '',
+        createdAt: d.createdAt || null,
+      }));
+      return res.json({ total: announcements.length, announcements });
+    } catch (err) {
+      return next(err);
     }
   });
 
@@ -650,10 +749,11 @@ export function createApiRouter({
       }
 
       const historyCol = await getHistoryCol();
-      const docs = await historyCol
+      const allDocs = await historyCol
         .find({ userId: userSession.userId }, { projection: { resultsSnapshot: 0 } })
         .sort({ createdAt: -1, _id: -1 })
         .toArray();
+      const docs = allDocs.filter((d) => !d.userCleared);
 
       return res.json({
         total: docs.length,
@@ -680,7 +780,7 @@ export function createApiRouter({
 
       const historyCol = await getHistoryCol();
       const doc = await historyCol.findOne({ _id: new ObjectId(rawId) });
-      if (!doc || doc.userId !== userSession.userId) {
+      if (!doc || doc.userId !== userSession.userId || doc.userCleared) {
         return res.status(404).json({ error: 'Test attempt not found.' });
       }
 
@@ -693,7 +793,7 @@ export function createApiRouter({
     }
   });
 
-  // DELETE /api/test-history/:id (scoped strictly to authenticated test-taker)
+  // DELETE /api/test-history/:id (hides from user history while preserving record for admin audit)
   router.delete('/test-history/:id', async (req, res, next) => {
     try {
       const userSession = await resolveRequestUser(req);
@@ -707,13 +807,15 @@ export function createApiRouter({
       }
 
       const historyCol = await getHistoryCol();
-      const del = await historyCol.deleteOne({
-        _id: new ObjectId(rawId),
-        userId: userSession.userId,
-      });
-      if (del.deletedCount === 0) {
+      const doc = await historyCol.findOne({ _id: new ObjectId(rawId) });
+      if (!doc || doc.userId !== userSession.userId || doc.userCleared) {
         return res.status(404).json({ error: 'Test attempt not found.' });
       }
+
+      await historyCol.updateOne(
+        { _id: new ObjectId(rawId) },
+        { $set: { userCleared: true, userClearedAt: new Date().toISOString() } }
+      );
 
       return res.json({ deleted: true, id: rawId });
     } catch (err) {
@@ -721,7 +823,7 @@ export function createApiRouter({
     }
   });
 
-  // DELETE /api/test-history (scoped strictly to authenticated test-taker)
+  // DELETE /api/test-history (clears user's view while preserving records for Admin History)
   router.delete('/test-history', async (req, res, next) => {
     try {
       const userSession = await resolveRequestUser(req);
@@ -730,8 +832,25 @@ export function createApiRouter({
       }
 
       const historyCol = await getHistoryCol();
-      const del = await historyCol.deleteMany({ userId: userSession.userId });
-      return res.json({ deletedCount: del.deletedCount });
+      const now = new Date().toISOString();
+      const userDocs = await historyCol.find({ userId: userSession.userId }).toArray();
+      const activeDocs = userDocs.filter((d) => !d.userCleared);
+
+      if (typeof historyCol.updateMany === 'function') {
+        await historyCol.updateMany(
+          { userId: userSession.userId },
+          { $set: { userCleared: true, userClearedAt: now } }
+        );
+      } else {
+        for (const d of activeDocs) {
+          await historyCol.updateOne(
+            { _id: d._id },
+            { $set: { userCleared: true, userClearedAt: now } }
+          );
+        }
+      }
+
+      return res.json({ deletedCount: activeDocs.length });
     } catch (err) {
       return next(err);
     }
