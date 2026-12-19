@@ -83,14 +83,47 @@ export function createBanksRouter({
       });
     },
     async (req, res, next) => {
-      try {
-        if (!req.file?.buffer) {
-          return res.status(400).json({ error: 'Please select a PDF file to process.' });
+      const wantsStream = req.query?.stream === '1';
+
+      if (!req.file?.buffer) {
+        return res.status(400).json({ error: 'Please select a PDF file to process.' });
+      }
+
+      const bankName = String(req.body?.displayName || req.file.originalname || '').trim();
+      const subject = String(req.body?.description || req.body?.category || '').trim();
+
+      if (wantsStream) {
+        res.setHeader('Content-Type', 'application/x-ndjson; charset=utf-8');
+        res.setHeader('Cache-Control', 'no-cache, no-transform');
+        res.flushHeaders?.();
+
+        const sendLine = (obj) => {
+          if (!res.writableEnded) {
+            res.write(`${JSON.stringify(obj)}\n`);
+          }
+        };
+
+        try {
+          const result = await extractPdfWithGrok(
+            req.file.buffer,
+            { bankName, subject },
+            {
+              onProgress: (progress) => sendLine({ type: 'progress', ...progress }),
+            }
+          );
+          sendLine({ type: 'result', data: result });
+          return res.end();
+        } catch (err) {
+          sendLine({
+            type: 'error',
+            status: err?.statusCode || 500,
+            error: err?.message || 'Automatic PDF extraction failed.',
+          });
+          return res.end();
         }
+      }
 
-        const bankName = String(req.body?.displayName || req.file.originalname || '').trim();
-        const subject = String(req.body?.description || req.body?.category || '').trim();
-
+      try {
         const result = await extractPdfWithGrok(req.file.buffer, {
           bankName,
           subject,

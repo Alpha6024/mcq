@@ -368,8 +368,19 @@ export async function extractQuestionsFromPdfWithGrok(
     grokConfig = getGrokConfig(),
     extractPagesFn = extractPdfPages,
     sleepFn = defaultSleep,
+    onProgress = null,
   } = {}
 ) {
+  const report = (payload) => {
+    if (typeof onProgress === 'function') {
+      try {
+        onProgress(payload);
+      } catch {
+        // ignore progress listener errors
+      }
+    }
+  };
+
   const { apiKey, apiUrl, fallbackModels, isGroqKey } = resolveEndpointAndModel(grokConfig);
   if (!apiKey) {
     const err = new Error(
@@ -378,6 +389,13 @@ export async function extractQuestionsFromPdfWithGrok(
     err.statusCode = 503;
     throw err;
   }
+
+  report({
+    stage: 'reading',
+    percent: 8,
+    extractedSoFar: 0,
+    message: 'Reading PDF pages and detecting images...',
+  });
 
   const { numPages, pages } = await extractPagesFn(pdfBuffer);
   const pageInfoMap = new Map(pages.map((p) => [p.pageNumber, p]));
@@ -392,12 +410,37 @@ export async function extractQuestionsFromPdfWithGrok(
   }
 
   const batches = buildAdaptivePageBatches(pages, { isGroqKey });
+  report({
+    stage: 'parsed',
+    percent: 15,
+    totalPages: numPages,
+    totalBatches: batches.length,
+    currentBatch: 0,
+    extractedSoFar: 0,
+    message: `Prepared ${numPages} page(s) in ${batches.length} AI batch${batches.length === 1 ? '' : 'es'}.`,
+  });
+
   const allExtracted = [];
   const warnings = [];
   let activeModelIdx = 0;
 
   for (let bIdx = 0; bIdx < batches.length; bIdx += 1) {
     const batchPages = batches[bIdx];
+    const startPage = batchPages[0].pageNumber;
+    const endPage = batchPages[batchPages.length - 1].pageNumber;
+    const pageLabel = startPage === endPage ? `page ${startPage}` : `pages ${startPage}–${endPage}`;
+    const basePct = 15 + Math.round((bIdx / Math.max(1, batches.length)) * 80);
+
+    report({
+      stage: 'extracting',
+      percent: basePct,
+      totalPages: numPages,
+      totalBatches: batches.length,
+      currentBatch: bIdx + 1,
+      extractedSoFar: allExtracted.length,
+      message: `Extracting ${pageLabel} (batch ${bIdx + 1} of ${batches.length})...`,
+    });
+
     const prompt = buildGrokExtractionPrompt({
       bankName,
       subject,
@@ -464,7 +507,17 @@ export async function extractQuestionsFromPdfWithGrok(
               throw err;
             }
 
-            await sleepFn(Math.min(waitMs + 400, 65_000));
+            const pauseMs = Math.min(waitMs + 400, 65_000);
+            report({
+              stage: 'rate_limit_wait',
+              percent: basePct,
+              totalPages: numPages,
+              totalBatches: batches.length,
+              currentBatch: bIdx + 1,
+              extractedSoFar: allExtracted.length,
+              message: `AI rate limit pause (~${Math.ceil(pauseMs / 1000)}s) before retrying ${pageLabel}...`,
+            });
+            await sleepFn(pauseMs);
             continue;
           }
 
@@ -496,6 +549,17 @@ export async function extractQuestionsFromPdfWithGrok(
       );
     }
 
+    const donePct = 15 + Math.round(((bIdx + 1) / Math.max(1, batches.length)) * 80);
+    report({
+      stage: 'batch_done',
+      percent: donePct,
+      totalPages: numPages,
+      totalBatches: batches.length,
+      currentBatch: bIdx + 1,
+      extractedSoFar: allExtracted.length,
+      message: `Processed ${pageLabel} (${allExtracted.length} questions extracted so far)...`,
+    });
+
     // Proactive pacing before next batch using Groq rate-limit headers
     if (bIdx < batches.length - 1 && isGroqKey && lastRateHeaders) {
       const lowTokens =
@@ -513,9 +577,28 @@ export async function extractQuestionsFromPdfWithGrok(
           activeModelIdx = (activeModelIdx + 1) % fallbackModels.length;
         }
         const pauseMs = Math.min(lastRateHeaders.resetTokensMs + 350, 62_000);
+        report({
+          stage: 'rate_limit_wait',
+          percent: donePct,
+          totalPages: numPages,
+          totalBatches: batches.length,
+          currentBatch: bIdx + 1,
+          extractedSoFar: allExtracted.length,
+          message: `Pacing ~${Math.ceil(pauseMs / 1000)}s for AI token quota reset (${allExtracted.length} questions saved)...`,
+        });
         await sleepFn(pauseMs);
       } else if (lowRequests && lastRateHeaders.resetRequestsMs > 0 && lastRateHeaders.resetRequestsMs <= 62_000) {
-        await sleepFn(lastRateHeaders.resetRequestsMs + 350);
+        const pauseMs = lastRateHeaders.resetRequestsMs + 350;
+        report({
+          stage: 'rate_limit_wait',
+          percent: donePct,
+          totalPages: numPages,
+          totalBatches: batches.length,
+          currentBatch: bIdx + 1,
+          extractedSoFar: allExtracted.length,
+          message: `Pacing ~${Math.ceil(pauseMs / 1000)}s for AI request quota reset...`,
+        });
+        await sleepFn(pauseMs);
       } else {
         await sleepFn(1000);
       }
@@ -534,6 +617,16 @@ export async function extractQuestionsFromPdfWithGrok(
   );
 
   const needsReviewCount = normalized.filter((q) => q.needsReview).length;
+
+  report({
+    stage: 'complete',
+    percent: 100,
+    totalPages: numPages,
+    totalBatches: batches.length,
+    currentBatch: batches.length,
+    extractedSoFar: normalized.length,
+    message: `Complete! Extracted ${normalized.length} questions.`,
+  });
 
   return {
     totalPages: numPages,

@@ -190,6 +190,7 @@ describe('Phase 5: Grok PDF-to-MCQ Extraction Pipeline', () => {
     const fakePdfBuffer = Buffer.from('%PDF-1.4\n...mock...', 'ascii');
     const calls = [];
     const sleeps = [];
+    const progressEvents = [];
 
     const result = await extractQuestionsFromPdfWithGrok(
       fakePdfBuffer,
@@ -198,6 +199,9 @@ describe('Phase 5: Grok PDF-to-MCQ Extraction Pipeline', () => {
         grokConfig: { apiKey: 'gsk_demo_groq_key_12345' },
         sleepFn: async (ms) => {
           sleeps.push(ms);
+        },
+        onProgress: (evt) => {
+          progressEvents.push(evt);
         },
         extractPagesFn: async () => ({
           numPages: 3,
@@ -290,6 +294,11 @@ describe('Phase 5: Grok PDF-to-MCQ Extraction Pipeline', () => {
     ]);
     expect(sleeps[0]).toBe(6850); // 6.5s + 350ms proactive reset wait
     expect(result.totalExtracted).toBe(2);
+    expect(progressEvents[0].stage).toBe('reading');
+    expect(progressEvents.some((e) => e.stage === 'rate_limit_wait')).toBe(true);
+    expect(progressEvents[progressEvents.length - 1].stage).toBe('complete');
+    expect(progressEvents[progressEvents.length - 1].percent).toBe(100);
+    expect(progressEvents[progressEvents.length - 1].extractedSoFar).toBe(2);
   });
 
   it('rejects invalid non-PDF file buffers cleanly', async () => {

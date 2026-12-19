@@ -35,7 +35,14 @@ export default function CreateQuestionBankPage({
 
   const [selectedPdfFile, setSelectedPdfFile] = useState(null);
   const [isExtractingPdf, setIsExtractingPdf] = useState(false);
-  const [extractionStage, setExtractionStage] = useState('');
+  const [extractionProgress, setExtractionProgress] = useState({
+    percent: 0,
+    stage: '',
+    message: '',
+    currentBatch: 0,
+    totalBatches: 0,
+    extractedSoFar: 0,
+  });
   const [extractionMeta, setExtractionMeta] = useState(null);
   const [extractedQuestions, setExtractedQuestions] = useState(null);
 
@@ -71,20 +78,37 @@ export default function CreateQuestionBankPage({
     }
 
     setIsExtractingPdf(true);
-    setExtractionStage('Reading PDF pages...');
+    setExtractionProgress({
+      percent: 4,
+      stage: 'uploading',
+      message: 'Uploading PDF to server...',
+      currentBatch: 0,
+      totalBatches: 0,
+      extractedSoFar: 0,
+    });
     try {
-      const timer = setTimeout(() => {
-        setExtractionStage('AI is extracting MCQs (pacing batches safely for rate limits — please keep this page open)...');
-      }, 1200);
-
       const effectiveName =
         displayName.trim() || selectedPdfFile.name.replace(/\.pdf$/i, '').trim();
 
-      const res = await extractPdfWithGrokApi(selectedPdfFile, {
-        displayName: effectiveName,
-        category: category.trim(),
-      });
-      clearTimeout(timer);
+      const res = await extractPdfWithGrokApi(
+        selectedPdfFile,
+        {
+          displayName: effectiveName,
+          category: category.trim(),
+        },
+        {
+          onProgress: (evt) => {
+            setExtractionProgress((prev) => ({
+              percent: typeof evt.percent === 'number' ? evt.percent : prev.percent,
+              stage: evt.stage || prev.stage,
+              message: evt.message || prev.message,
+              currentBatch: evt.currentBatch ?? prev.currentBatch,
+              totalBatches: evt.totalBatches ?? prev.totalBatches,
+              extractedSoFar: evt.extractedSoFar ?? prev.extractedSoFar,
+            }));
+          },
+        }
+      );
 
       if (!displayName.trim()) {
         setDisplayName(effectiveName);
@@ -115,7 +139,6 @@ export default function CreateQuestionBankPage({
       });
     } finally {
       setIsExtractingPdf(false);
-      setExtractionStage('');
     }
   };
 
@@ -369,8 +392,48 @@ export default function CreateQuestionBankPage({
             </button>
           </div>
 
-          {isExtractingPdf && extractionStage && (
-            <p className="mt-3 text-xs font-semibold text-indigo-700">{extractionStage}</p>
+          {isExtractingPdf && (
+            <div className="mx-auto mt-5 max-w-lg rounded-xl border border-indigo-200 bg-white p-4 text-left shadow-xs">
+              <div className="flex items-center justify-between gap-2 text-xs font-semibold text-slate-800">
+                <span className="truncate">
+                  {extractionProgress.message || 'Processing PDF...'}
+                </span>
+                <span className="shrink-0 text-indigo-700">
+                  {Math.min(100, Math.max(0, extractionProgress.percent))}%
+                </span>
+              </div>
+
+              <div
+                role="progressbar"
+                aria-valuemin={0}
+                aria-valuemax={100}
+                aria-valuenow={Math.min(100, Math.max(0, extractionProgress.percent))}
+                className="mt-2 h-2.5 w-full overflow-hidden rounded-full bg-slate-100"
+              >
+                <div
+                  className={`h-full rounded-full transition-all duration-300 ${
+                    extractionProgress.stage === 'rate_limit_wait'
+                      ? 'bg-amber-500'
+                      : 'bg-indigo-600'
+                  }`}
+                  style={{
+                    width: `${Math.min(100, Math.max(4, extractionProgress.percent))}%`,
+                  }}
+                />
+              </div>
+
+              <div className="mt-2 flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-500">
+                <span>
+                  {extractionProgress.totalBatches > 0
+                    ? `Batch ${extractionProgress.currentBatch} of ${extractionProgress.totalBatches}`
+                    : 'Initializing AI extraction'}
+                </span>
+                <span className="font-semibold text-emerald-700">
+                  {extractionProgress.extractedSoFar} question
+                  {extractionProgress.extractedSoFar === 1 ? '' : 's'} detected
+                </span>
+              </div>
+            </div>
           )}
         </div>
 

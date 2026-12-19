@@ -133,16 +133,103 @@ export function createBankApi({
   });
 }
 
-export function extractPdfWithGrokApi(file, { displayName = '', category = '', description = '' } = {}) {
+export async function extractPdfWithGrokApi(
+  file,
+  { displayName = '', category = '', description = '' } = {},
+  { onProgress = null } = {}
+) {
   const formData = new FormData();
   formData.append('pdf', file);
   if (displayName) formData.append('displayName', displayName);
   if (category) formData.append('category', category);
   if (description) formData.append('description', description);
-  return requestJson('/banks/extract-pdf', {
+
+  if (typeof onProgress !== 'function') {
+    return requestJson('/banks/extract-pdf', {
+      method: 'POST',
+      body: formData,
+    });
+  }
+
+  const headers = {};
+  const userToken = getAuthAccessToken();
+  if (userToken) {
+    headers.Authorization = `Bearer ${userToken}`;
+  }
+
+  const response = await fetch(`${API_BASE}/banks/extract-pdf?stream=1`, {
     method: 'POST',
+    credentials: 'include',
+    headers,
     body: formData,
   });
+
+  const contentType = String(response.headers.get('content-type') || '').toLowerCase();
+  if (!response.ok || !contentType.includes('ndjson') || !response.body) {
+    const data = await response.json().catch(() => ({}));
+    if (!response.ok) {
+      const err = new Error(data?.error || `Request failed with status ${response.status}`);
+      err.status = response.status;
+      err.data = data;
+      throw err;
+    }
+    return data;
+  }
+
+  const reader = response.body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = '';
+  let finalResult = null;
+
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    buffer += decoder.decode(value, { stream: true });
+
+    const lines = buffer.split('\n');
+    buffer = lines.pop() || '';
+
+    for (const rawLine of lines) {
+      const line = rawLine.trim();
+      if (!line) continue;
+      let event = null;
+      try {
+        event = JSON.parse(line);
+      } catch {
+        continue;
+      }
+
+      if (event.type === 'progress') {
+        onProgress(event);
+      } else if (event.type === 'result') {
+        finalResult = event.data;
+      } else if (event.type === 'error') {
+        const err = new Error(event.error || 'PDF extraction failed.');
+        err.status = event.status || 500;
+        throw err;
+      }
+    }
+  }
+
+  if (buffer.trim()) {
+    try {
+      const tailEvent = JSON.parse(buffer.trim());
+      if (tailEvent.type === 'result') finalResult = tailEvent.data;
+      else if (tailEvent.type === 'error') {
+        const err = new Error(tailEvent.error || 'PDF extraction failed.');
+        err.status = tailEvent.status || 500;
+        throw err;
+      }
+    } catch (tailErr) {
+      if (tailErr?.status) throw tailErr;
+    }
+  }
+
+  if (!finalResult) {
+    throw new Error('Extraction stream ended before returning results.');
+  }
+
+  return finalResult;
 }
 
 export function fetchManageBankApi(collectionName) {
