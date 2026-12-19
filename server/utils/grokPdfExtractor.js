@@ -1,9 +1,9 @@
 import { getGrokConfig } from '../config/env.js';
 
 const MAX_PDF_PAGES = 120;
-const PAGES_PER_BATCH = 4;
 const XAI_API_URL = 'https://api.x.ai/v1/chat/completions';
 const GROQ_API_URL = 'https://api.groq.com/openai/v1/chat/completions';
+const GROQ_FALLBACK_MODELS = ['openai/gpt-oss-120b', 'qwen/qwen3.8-27b'];
 
 function resolveEndpointAndModel(grokConfig = {}) {
   const apiKey = String(grokConfig.apiKey || '').trim();
@@ -14,7 +14,102 @@ function resolveEndpointAndModel(grokConfig = {}) {
   const model =
     String(grokConfig.model || '').trim() ||
     (isGroqKey ? 'openai/gpt-oss-120b' : 'grok-3-mini');
-  return { apiKey, apiUrl, model, isGroqKey };
+  const fallbackModels = isGroqKey
+    ? [model, ...GROQ_FALLBACK_MODELS.filter((m) => m !== model)]
+    : [model];
+  return { apiKey, apiUrl, model, fallbackModels, isGroqKey };
+}
+
+/**
+ * Parse Groq / HTTP rate-limit duration strings like "2", "7.66s", "2m59.56s", "1h2m3s" into milliseconds.
+ */
+export function parseRateLimitDurationMs(rawValue) {
+  const val = String(rawValue || '').trim().toLowerCase();
+  if (!val) return 0;
+
+  if (/^\d+(?:\.\d+)?$/.test(val)) {
+    return Math.ceil(Number(val) * 1000);
+  }
+
+  let totalMs = 0;
+  const hMatch = val.match(/(\d+(?:\.\d+)?)h/);
+  const mMatch = val.match(/(\d+(?:\.\d+)?)m(?!s)/);
+  const sMatch = val.match(/(\d+(?:\.\d+)?)s/);
+  const msMatch = val.match(/(\d+(?:\.\d+)?)ms/);
+
+  if (hMatch) totalMs += Number(hMatch[1]) * 3600_000;
+  if (mMatch) totalMs += Number(mMatch[1]) * 60_000;
+  if (sMatch) totalMs += Number(sMatch[1]) * 1000;
+  if (msMatch) totalMs += Number(msMatch[1]);
+
+  return Math.ceil(totalMs);
+}
+
+function getHeaderValue(headers, name) {
+  if (!headers) return '';
+  if (typeof headers.get === 'function') {
+    return headers.get(name) || '';
+  }
+  const lower = name.toLowerCase();
+  for (const [k, v] of Object.entries(headers)) {
+    if (String(k).toLowerCase() === lower) return String(v || '');
+  }
+  return '';
+}
+
+function extractRateLimitState(headers) {
+  const retryAfterMs = parseRateLimitDurationMs(getHeaderValue(headers, 'retry-after'));
+  const remTokensRaw = getHeaderValue(headers, 'x-ratelimit-remaining-tokens');
+  const remRequestsRaw = getHeaderValue(headers, 'x-ratelimit-remaining-requests');
+  const resetTokensMs = parseRateLimitDurationMs(
+    getHeaderValue(headers, 'x-ratelimit-reset-tokens')
+  );
+  const resetRequestsMs = parseRateLimitDurationMs(
+    getHeaderValue(headers, 'x-ratelimit-reset-requests')
+  );
+
+  return {
+    retryAfterMs,
+    remainingTokens: remTokensRaw !== '' ? Number(remTokensRaw) : null,
+    remainingRequests: remRequestsRaw !== '' ? Number(remRequestsRaw) : null,
+    resetTokensMs,
+    resetRequestsMs,
+  };
+}
+
+/**
+ * Group non-blank PDF pages into token-safe batches so each request fits cleanly inside
+ * Groq's 8K TPM per-minute budget while maximizing throughput.
+ */
+export function buildAdaptivePageBatches(pages, { isGroqKey = false } = {}) {
+  const maxPages = isGroqKey ? 2 : 4;
+  const maxChars = isGroqKey ? 5200 : 16000;
+
+  const nonBlank = pages.filter((p) => !(p.isLowText && !p.hasImages));
+  const batches = [];
+  let current = [];
+  let currentChars = 0;
+
+  for (const page of nonBlank) {
+    const pageLen = String(page.text || '').length;
+    const exceedsPages = current.length >= maxPages;
+    const exceedsChars = current.length > 0 && currentChars + pageLen > maxChars;
+
+    if (exceedsPages || exceedsChars) {
+      batches.push(current);
+      current = [];
+      currentChars = 0;
+    }
+
+    current.push(page);
+    currentChars += pageLen;
+  }
+
+  if (current.length > 0) {
+    batches.push(current);
+  }
+
+  return batches;
 }
 
 let pdfjsPromise = null;
@@ -163,39 +258,16 @@ function buildGrokExtractionPrompt({
     .join('\n\n');
 
   return {
-    system: `You are a precise MCQ extraction assistant. Extract multiple-choice questions from PDF page text into strict JSON without inventing answers or image content.
-
+    system: `Extract all MCQs from PDF pages into strict JSON.
 Rules:
-1. Extract EVERY question found across the provided pages. Preserve original wording and retain duplicate questions if they appear as separate questions.
-2. Preserve programming code blocks, HTML/CSS/SQL/Java/JS snippets, indentation, and line breaks inside the "codeSnippet" field.
-3. Preserve all options as { "key": "A", "text": "..." }. If a question has no options, use options: [] and put text answer in "answerText" if clearly present.
-4. Set "correctAnswer" ONLY when the answer is explicitly stated or unambiguously indicated in the PDF text. If no answer key is visible or if uncertain, set "correctAnswer": "", set "needsReview": true, and explain why in "reviewNote". NEVER guess answers!
-5. If a page is tagged [PAGE_CONTAINS_IMAGES] or [LOW_OR_SCANNED_TEXT], or a question refers to a diagram/figure/image/screenshot, set "needsReview": true and note the missing/image dependency in "reviewNote".
-6. Include "explanation" only if present in the PDF; otherwise "".
-7. Number extracted questions sequentially starting near ${startingQuestionNumber}, and set "sourcePage" to the integer page number.
-
-Return strictly valid JSON matching:
-{
-  "questions": [
-    {
-      "questionNumber": 1,
-      "question": "Question text",
-      "codeSnippet": "",
-      "options": [
-        { "key": "A", "text": "Option 1" },
-        { "key": "B", "text": "Option 2" }
-      ],
-      "correctAnswer": "A",
-      "acceptedAnswers": [],
-      "answerText": "",
-      "explanation": "",
-      "sourcePage": 1,
-      "needsReview": false,
-      "reviewNote": ""
-    }
-  ]
-}`,
-    user: `Question Bank: ${bankName || 'Untitled'}\nSubject/Description: ${subject || 'General'}\n\nExtract all MCQs from these PDF pages:\n\n${formattedPages}`,
+- Keep original wording and duplicate questions if separate.
+- Preserve code formatting/indentation in "codeSnippet".
+- options: [{ "key": "A", "text": "..." }] (or [] with "answerText" if unoptioned).
+- Set "correctAnswer" ONLY if clearly stated in text; else "", "needsReview": true, and explain in "reviewNote". Never guess answers.
+- If [PAGE_CONTAINS_IMAGES], [LOW_OR_SCANNED_TEXT], or visual reference, set "needsReview": true and explain in "reviewNote".
+- Number from ${startingQuestionNumber}, include integer "sourcePage" and optional "explanation".
+JSON shape: {"questions":[{"questionNumber":1,"question":"","codeSnippet":"","options":[{"key":"A","text":""}],"correctAnswer":"","acceptedAnswers":[],"answerText":"","explanation":"","sourcePage":1,"needsReview":false,"reviewNote":""}]}`,
+    user: `Bank: ${bankName || 'Untitled'} (${subject || 'General'})\n\n${formattedPages}`,
   };
 }
 
@@ -282,8 +354,11 @@ function normalizeExtractedQuestion(raw, index, pageInfoMap) {
   };
 }
 
+const defaultSleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
 /**
- * Call xAI Grok Chat Completions API to extract MCQs from parsed PDF pages in safe batches.
+ * Call xAI Grok / Groq Chat Completions API to extract MCQs from parsed PDF pages
+ * with token-budget batching, proactive header pacing, model fallback, and 429 retry.
  */
 export async function extractQuestionsFromPdfWithGrok(
   pdfBuffer,
@@ -292,9 +367,10 @@ export async function extractQuestionsFromPdfWithGrok(
     fetchImpl = fetch,
     grokConfig = getGrokConfig(),
     extractPagesFn = extractPdfPages,
+    sleepFn = defaultSleep,
   } = {}
 ) {
-  const { apiKey, apiUrl, model } = resolveEndpointAndModel(grokConfig);
+  const { apiKey, apiUrl, fallbackModels, isGroqKey } = resolveEndpointAndModel(grokConfig);
   if (!apiKey) {
     const err = new Error(
       'GROK_API_KEY is not configured on the backend server.'
@@ -309,20 +385,19 @@ export async function extractQuestionsFromPdfWithGrok(
   const textPagesCount = pages.filter((p) => !p.isLowText).length;
   if (textPagesCount === 0) {
     const err = new Error(
-      'No selectable text was found in this PDF (it appears to be scanned images only). Try OCR or use the Generate Import Prompt workflow.'
+      'No selectable text was found in this PDF (it appears to be scanned images only).'
     );
     err.statusCode = 422;
     throw err;
   }
 
+  const batches = buildAdaptivePageBatches(pages, { isGroqKey });
   const allExtracted = [];
   const warnings = [];
+  let activeModelIdx = 0;
 
-  for (let start = 0; start < pages.length; start += PAGES_PER_BATCH) {
-    const batchPages = pages.slice(start, start + PAGES_PER_BATCH);
-    const hasOnlyBlankPages = batchPages.every((p) => p.isLowText && !p.hasImages);
-    if (hasOnlyBlankPages) continue;
-
+  for (let bIdx = 0; bIdx < batches.length; bIdx += 1) {
+    const batchPages = batches[bIdx];
     const prompt = buildGrokExtractionPrompt({
       bankName,
       subject,
@@ -330,7 +405,7 @@ export async function extractQuestionsFromPdfWithGrok(
       startingQuestionNumber: allExtracted.length + 1,
     });
 
-    const callAiBatch = async (useStrictJsonMode) =>
+    const sendBatchRequest = async (targetModel, useStrictJsonMode) =>
       fetchImpl(apiUrl, {
         method: 'POST',
         headers: {
@@ -338,7 +413,7 @@ export async function extractQuestionsFromPdfWithGrok(
           Authorization: `Bearer ${apiKey}`,
         },
         body: JSON.stringify({
-          model,
+          model: targetModel,
           temperature: 0.1,
           ...(useStrictJsonMode ? { response_format: { type: 'json_object' } } : {}),
           messages: [
@@ -348,53 +423,66 @@ export async function extractQuestionsFromPdfWithGrok(
         }),
       });
 
-    let response = await callAiBatch(true);
+    let completedResponse = null;
+    let lastRateHeaders = null;
 
-    if (!response.ok) {
-      const errBody = await response.text().catch(() => '');
-      const status = response.status;
+    // Try up to 4 attempts per batch (supports model fallback + retry-after backoff on 429)
+    for (let attempt = 0; attempt < 4; attempt += 1) {
+      const targetModel = fallbackModels[activeModelIdx % fallbackModels.length];
+      let response = await sendBatchRequest(targetModel, true);
 
-      // Retry once without response_format if provider reports json_validate_failed on dense pages
-      if (status === 400 && /json/i.test(errBody)) {
-        response = await callAiBatch(false);
-        if (response.ok) {
-          const retryJson = await response.json();
-          const retryContent = retryJson?.choices?.[0]?.message?.content || '';
-          try {
-            const batchQuestions = parseJsonFromGrokContent(retryContent);
-            for (const q of batchQuestions) {
-              if (q && (String(q.question || '').trim() || String(q.codeSnippet || '').trim())) {
-                allExtracted.push(q);
-              }
-            }
-          } catch {
-            warnings.push(
-              `Pages ${batchPages[0].pageNumber}–${batchPages[batchPages.length - 1].pageNumber} returned partially unreadable formatting and may need manual review.`
-            );
+      if (!response.ok) {
+        const errBody = await response.text().catch(() => '');
+        const status = response.status;
+
+        if (status === 400 && /json/i.test(errBody)) {
+          response = await sendBatchRequest(targetModel, false);
+        }
+
+        if (!response.ok) {
+          if (response.status === 401 || response.status === 403) {
+            const err = new Error('AI API authentication failed. Verify GROK_API_KEY on the server.');
+            err.statusCode = 502;
+            throw err;
           }
-          continue;
+
+          if (response.status === 429) {
+            const rl = extractRateLimitState(response.headers);
+            // If another Groq model bucket is available, rotate immediately before sleeping
+            if (isGroqKey && fallbackModels.length > 1 && attempt === 0) {
+              activeModelIdx = (activeModelIdx + 1) % fallbackModels.length;
+              continue;
+            }
+
+            const waitMs = Math.max(rl.retryAfterMs, rl.resetTokensMs, 3000);
+            if (waitMs > 90_000 || attempt === 3) {
+              const waitSec = Math.max(1, Math.ceil(waitMs / 1000));
+              const err = new Error(
+                `AI rate limit reached (TPM/RPD quota). Wait ~${waitSec}s and try again, or split a very large PDF.`
+              );
+              err.statusCode = 429;
+              throw err;
+            }
+
+            await sleepFn(Math.min(waitMs + 400, 65_000));
+            continue;
+          }
+
+          const finalErrBody = errBody || (await response.text().catch(() => ''));
+          const err = new Error(
+            `AI extraction error (HTTP ${response.status}) on pages ${batchPages[0].pageNumber}-${batchPages[batchPages.length - 1].pageNumber}: ${finalErrBody.slice(0, 180)}`
+          );
+          err.statusCode = 502;
+          throw err;
         }
       }
 
-      if (status === 401 || status === 403) {
-        const err = new Error('AI API authentication failed. Verify GROK_API_KEY on the server.');
-        err.statusCode = 502;
-        throw err;
-      }
-      if (status === 429) {
-        const err = new Error('AI API rate limit reached. Please wait a moment and try again.');
-        err.statusCode = 429;
-        throw err;
-      }
-      const err = new Error(
-        `AI extraction error (HTTP ${status}) on pages ${batchPages[0].pageNumber}-${batchPages[batchPages.length - 1].pageNumber}: ${errBody.slice(0, 180)}`
-      );
-      err.statusCode = 502;
-      throw err;
+      lastRateHeaders = extractRateLimitState(response.headers);
+      completedResponse = await response.json();
+      break;
     }
 
-    const json = await response.json();
-    const content = json?.choices?.[0]?.message?.content || '';
+    const content = completedResponse?.choices?.[0]?.message?.content || '';
     try {
       const batchQuestions = parseJsonFromGrokContent(content);
       for (const q of batchQuestions) {
@@ -406,6 +494,31 @@ export async function extractQuestionsFromPdfWithGrok(
       warnings.push(
         `Pages ${batchPages[0].pageNumber}–${batchPages[batchPages.length - 1].pageNumber} returned partially unreadable formatting and may need manual review.`
       );
+    }
+
+    // Proactive pacing before next batch using Groq rate-limit headers
+    if (bIdx < batches.length - 1 && isGroqKey && lastRateHeaders) {
+      const lowTokens =
+        lastRateHeaders.remainingTokens !== null &&
+        !Number.isNaN(lastRateHeaders.remainingTokens) &&
+        lastRateHeaders.remainingTokens < 2800;
+      const lowRequests =
+        lastRateHeaders.remainingRequests !== null &&
+        !Number.isNaN(lastRateHeaders.remainingRequests) &&
+        lastRateHeaders.remainingRequests <= 1;
+
+      if (lowTokens && lastRateHeaders.resetTokensMs > 0) {
+        // Rotate to second model if available, otherwise wait for TPM reset
+        if (fallbackModels.length > 1) {
+          activeModelIdx = (activeModelIdx + 1) % fallbackModels.length;
+        }
+        const pauseMs = Math.min(lastRateHeaders.resetTokensMs + 350, 62_000);
+        await sleepFn(pauseMs);
+      } else if (lowRequests && lastRateHeaders.resetRequestsMs > 0 && lastRateHeaders.resetRequestsMs <= 62_000) {
+        await sleepFn(lastRateHeaders.resetRequestsMs + 350);
+      } else {
+        await sleepFn(1000);
+      }
     }
   }
 

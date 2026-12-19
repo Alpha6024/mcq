@@ -74,7 +74,7 @@ export default function CreateQuestionBankPage({
     setExtractionStage('Reading PDF pages...');
     try {
       const timer = setTimeout(() => {
-        setExtractionStage('AI is extracting questions, options & answers...');
+        setExtractionStage('AI is extracting MCQs (pacing batches safely for rate limits — please keep this page open)...');
       }, 1200);
 
       const effectiveName =

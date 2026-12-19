@@ -2,7 +2,11 @@ import { describe, it, expect, beforeEach } from 'vitest';
 import { EventEmitter } from 'node:events';
 import { ObjectId } from 'mongodb';
 import { createApp } from '../app.js';
-import { extractQuestionsFromPdfWithGrok } from '../utils/grokPdfExtractor.js';
+import {
+  extractQuestionsFromPdfWithGrok,
+  parseRateLimitDurationMs,
+  buildAdaptivePageBatches,
+} from '../utils/grokPdfExtractor.js';
 
 function createMockCol(initialDocs = []) {
   const docs = initialDocs.map((d) => ({ ...d }));
@@ -168,6 +172,124 @@ describe('Phase 5: Grok PDF-to-MCQ Extraction Pipeline', () => {
 
     expect(calledUrl).toBe('https://api.groq.com/openai/v1/chat/completions');
     expect(calledModel).toBe('openai/gpt-oss-120b');
+  });
+
+  it('parses Groq rate-limit durations, chunks pages under 8K TPM, rotates models, and retries 429 cleanly', async () => {
+    expect(parseRateLimitDurationMs('2')).toBe(2000);
+    expect(parseRateLimitDurationMs('7.66s')).toBe(7660);
+    expect(parseRateLimitDurationMs('2m59.56s')).toBe(179560);
+
+    const largePages = [
+      { pageNumber: 1, text: 'A'.repeat(3500), isLowText: false, hasImages: false },
+      { pageNumber: 2, text: 'B'.repeat(3500), isLowText: false, hasImages: false },
+      { pageNumber: 3, text: 'C'.repeat(1000), isLowText: false, hasImages: false },
+    ];
+    const batches = buildAdaptivePageBatches(largePages, { isGroqKey: true });
+    expect(batches).toHaveLength(2); // Page 1 alone, then Pages 2+3 together (<5200 chars)
+
+    const fakePdfBuffer = Buffer.from('%PDF-1.4\n...mock...', 'ascii');
+    const calls = [];
+    const sleeps = [];
+
+    const result = await extractQuestionsFromPdfWithGrok(
+      fakePdfBuffer,
+      { bankName: 'Rate Limit Test' },
+      {
+        grokConfig: { apiKey: 'gsk_demo_groq_key_12345' },
+        sleepFn: async (ms) => {
+          sleeps.push(ms);
+        },
+        extractPagesFn: async () => ({
+          numPages: 3,
+          pages: largePages,
+        }),
+        fetchImpl: async (_url, opts) => {
+          const parsed = JSON.parse(opts.body);
+          calls.push(parsed.model);
+
+          // First attempt hits 429 -> should rotate from gpt-oss-120b to qwen3.8-27b!
+          if (calls.length === 1) {
+            return {
+              ok: false,
+              status: 429,
+              headers: new Headers({ 'retry-after': '4', 'x-ratelimit-reset-tokens': '5s' }),
+              async text() {
+                return 'Rate limit';
+              },
+            };
+          }
+
+          // Second attempt succeeds with low remaining tokens -> triggers proactive sleep before batch 2
+          if (calls.length === 2) {
+            return {
+              ok: true,
+              status: 200,
+              headers: new Headers({
+                'x-ratelimit-remaining-tokens': '1200',
+                'x-ratelimit-reset-tokens': '6.5s',
+              }),
+              async json() {
+                return {
+                  choices: [
+                    {
+                      message: {
+                        content: JSON.stringify({
+                          questions: [
+                            {
+                              questionNumber: 1,
+                              question: 'Q1?',
+                              options: [{ key: 'A', text: 'Yes' }],
+                              correctAnswer: 'A',
+                              sourcePage: 1,
+                            },
+                          ],
+                        }),
+                      },
+                    },
+                  ],
+                };
+              },
+            };
+          }
+
+          // Batch 2 succeeds cleanly
+          return {
+            ok: true,
+            status: 200,
+            headers: new Headers({ 'x-ratelimit-remaining-tokens': '6000' }),
+            async json() {
+              return {
+                choices: [
+                  {
+                    message: {
+                      content: JSON.stringify({
+                        questions: [
+                          {
+                            questionNumber: 2,
+                            question: 'Q2?',
+                            options: [{ key: 'A', text: 'No' }],
+                            correctAnswer: 'A',
+                            sourcePage: 2,
+                          },
+                        ],
+                      }),
+                    },
+                  },
+                ],
+              };
+            },
+          };
+        },
+      }
+    );
+
+    expect(calls).toEqual([
+      'openai/gpt-oss-120b',
+      'qwen/qwen3.8-27b',
+      'openai/gpt-oss-120b',
+    ]);
+    expect(sleeps[0]).toBe(6850); // 6.5s + 350ms proactive reset wait
+    expect(result.totalExtracted).toBe(2);
   });
 
   it('rejects invalid non-PDF file buffers cleanly', async () => {
