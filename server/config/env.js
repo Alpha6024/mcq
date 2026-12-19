@@ -84,14 +84,31 @@ export function getSupabaseConfig() {
 }
 
 /**
- * Load Grok API configuration (server-only).
+ * Load AI extraction API configuration (server-only).
+ * Automatically supports both xAI Grok (`xai-...`) and Groq (`gsk_...`) OpenAI-compatible endpoints.
  */
 export function getGrokConfig() {
   loadAtlasEnv();
 
+  const apiKey = (process.env.GROK_API_KEY || process.env.GROQ_API_KEY || '').trim();
+  const isGroqKey = apiKey.startsWith('gsk_');
+  const explicitModel = (process.env.GROK_MODEL || process.env.GROQ_MODEL || '').trim();
+  const explicitUrl = (process.env.GROK_API_URL || '').trim();
+
+  const apiUrl =
+    explicitUrl ||
+    (isGroqKey
+      ? 'https://api.groq.com/openai/v1/chat/completions'
+      : 'https://api.x.ai/v1/chat/completions');
+
+  const model =
+    explicitModel || (isGroqKey ? 'openai/gpt-oss-120b' : 'grok-3-mini');
+
   return {
-    apiKey: (process.env.GROK_API_KEY || '').trim(),
-    model: (process.env.GROK_MODEL || 'grok-3-mini').trim(),
+    apiKey,
+    apiUrl,
+    model,
+    provider: isGroqKey ? 'groq' : 'xai',
   };
 }
 

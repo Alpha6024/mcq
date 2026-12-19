@@ -1,8 +1,21 @@
 import { getGrokConfig } from '../config/env.js';
 
 const MAX_PDF_PAGES = 120;
-const PAGES_PER_BATCH = 5;
-const GROK_API_URL = 'https://api.x.ai/v1/chat/completions';
+const PAGES_PER_BATCH = 4;
+const XAI_API_URL = 'https://api.x.ai/v1/chat/completions';
+const GROQ_API_URL = 'https://api.groq.com/openai/v1/chat/completions';
+
+function resolveEndpointAndModel(grokConfig = {}) {
+  const apiKey = String(grokConfig.apiKey || '').trim();
+  const isGroqKey = apiKey.startsWith('gsk_');
+  const apiUrl =
+    String(grokConfig.apiUrl || '').trim() ||
+    (isGroqKey ? GROQ_API_URL : XAI_API_URL);
+  const model =
+    String(grokConfig.model || '').trim() ||
+    (isGroqKey ? 'openai/gpt-oss-120b' : 'grok-3-mini');
+  return { apiKey, apiUrl, model, isGroqKey };
+}
 
 let pdfjsPromise = null;
 async function getPdfJs() {
@@ -281,7 +294,8 @@ export async function extractQuestionsFromPdfWithGrok(
     extractPagesFn = extractPdfPages,
   } = {}
 ) {
-  if (!grokConfig?.apiKey) {
+  const { apiKey, apiUrl, model } = resolveEndpointAndModel(grokConfig);
+  if (!apiKey) {
     const err = new Error(
       'GROK_API_KEY is not configured on the backend server.'
     );
@@ -316,38 +330,64 @@ export async function extractQuestionsFromPdfWithGrok(
       startingQuestionNumber: allExtracted.length + 1,
     });
 
-    const response = await fetchImpl(GROK_API_URL, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        Authorization: `Bearer ${grokConfig.apiKey}`,
-      },
-      body: JSON.stringify({
-        model: grokConfig.model || 'grok-3-mini',
-        temperature: 0.1,
-        response_format: { type: 'json_object' },
-        messages: [
-          { role: 'system', content: prompt.system },
-          { role: 'user', content: prompt.user },
-        ],
-      }),
-    });
+    const callAiBatch = async (useStrictJsonMode) =>
+      fetchImpl(apiUrl, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${apiKey}`,
+        },
+        body: JSON.stringify({
+          model,
+          temperature: 0.1,
+          ...(useStrictJsonMode ? { response_format: { type: 'json_object' } } : {}),
+          messages: [
+            { role: 'system', content: prompt.system },
+            { role: 'user', content: prompt.user },
+          ],
+        }),
+      });
+
+    let response = await callAiBatch(true);
 
     if (!response.ok) {
       const errBody = await response.text().catch(() => '');
       const status = response.status;
+
+      // Retry once without response_format if provider reports json_validate_failed on dense pages
+      if (status === 400 && /json/i.test(errBody)) {
+        response = await callAiBatch(false);
+        if (response.ok) {
+          const retryJson = await response.json();
+          const retryContent = retryJson?.choices?.[0]?.message?.content || '';
+          try {
+            const batchQuestions = parseJsonFromGrokContent(retryContent);
+            for (const q of batchQuestions) {
+              if (q && (String(q.question || '').trim() || String(q.codeSnippet || '').trim())) {
+                allExtracted.push(q);
+              }
+            }
+          } catch {
+            warnings.push(
+              `Pages ${batchPages[0].pageNumber}–${batchPages[batchPages.length - 1].pageNumber} returned partially unreadable formatting and may need manual review.`
+            );
+          }
+          continue;
+        }
+      }
+
       if (status === 401 || status === 403) {
-        const err = new Error('Grok API authentication failed. Verify GROK_API_KEY on the server.');
+        const err = new Error('AI API authentication failed. Verify GROK_API_KEY on the server.');
         err.statusCode = 502;
         throw err;
       }
       if (status === 429) {
-        const err = new Error('Grok API rate limit reached. Please wait a moment and try again.');
+        const err = new Error('AI API rate limit reached. Please wait a moment and try again.');
         err.statusCode = 429;
         throw err;
       }
       const err = new Error(
-        `Grok extraction error (HTTP ${status}) on pages ${batchPages[0].pageNumber}-${batchPages[batchPages.length - 1].pageNumber}: ${errBody.slice(0, 180)}`
+        `AI extraction error (HTTP ${status}) on pages ${batchPages[0].pageNumber}-${batchPages[batchPages.length - 1].pageNumber}: ${errBody.slice(0, 180)}`
       );
       err.statusCode = 502;
       throw err;

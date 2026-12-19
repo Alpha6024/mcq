@@ -138,6 +138,38 @@ describe('Phase 5: Grok PDF-to-MCQ Extraction Pipeline', () => {
     expect(result.questions[1].reviewNote).toMatch(/answer|image/i);
   });
 
+  it('auto-routes gsk_ keys to Groq endpoint & model cleanly', async () => {
+    const fakePdfBuffer = Buffer.from('%PDF-1.4\n...mock...', 'ascii');
+    let calledUrl = '';
+    let calledModel = '';
+
+    await extractQuestionsFromPdfWithGrok(
+      fakePdfBuffer,
+      { bankName: 'Groq Test' },
+      {
+        grokConfig: { apiKey: 'gsk_demo_groq_key_12345' },
+        extractPagesFn: async () => ({
+          numPages: 1,
+          pages: [{ pageNumber: 1, text: '1. Capital of India?\nA) Delhi\nAnswer: A', hasImages: false, isLowText: false }],
+        }),
+        fetchImpl: async (url, opts) => {
+          calledUrl = url;
+          calledModel = JSON.parse(opts.body).model;
+          return {
+            ok: true,
+            status: 200,
+            async json() {
+              return { choices: [{ message: { content: JSON.stringify({ questions: [] }) } }] };
+            },
+          };
+        },
+      }
+    );
+
+    expect(calledUrl).toBe('https://api.groq.com/openai/v1/chat/completions');
+    expect(calledModel).toBe('openai/gpt-oss-120b');
+  });
+
   it('rejects invalid non-PDF file buffers cleanly', async () => {
     await expect(
       extractQuestionsFromPdfWithGrok(
